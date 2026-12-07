@@ -3,7 +3,7 @@ import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.loop import build_order_confirmation_card
+from app.agent.cards import build_order_confirmation_card
 from app.data.addresses import save_address
 from app.data.conversations import get_or_create_conversation
 from app.data.messages import save_message

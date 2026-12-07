@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=str(BACKEND_DIR / ".env"),
         env_file_encoding="utf-8",
+        # Without this, a validation error includes the settings' values, secrets too.
+        hide_input_in_errors=True,
     )
 
     # Database
@@ -54,6 +56,9 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_model: str = ""
+
+    # Gemini fallback (used when Groq is unavailable)
+    gemini_fallback_model: str = "gemini-2.0-flash"
 
     # Agent loop
     max_rounds: int = 5

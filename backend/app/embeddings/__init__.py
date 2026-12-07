@@ -1,10 +1,10 @@
 """Embedding layer. Only this folder talks to an embedding API."""
 
 from app.config import settings
-from app.embeddings import gemini
+from app.embeddings import langchain_embeddings
 from app.embeddings.errors import EmbeddingError
 
-_PROVIDERS = {"gemini": gemini}
+_PROVIDERS = {"gemini": langchain_embeddings}
 
 
 def _provider():

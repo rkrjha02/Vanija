@@ -1,13 +1,13 @@
-"""Tests for the provider layer: retries on timeout and rate-limit, error handling."""
+"""Tests for the LangChain provider layer: error mapping, response parsing."""
 
 import asyncio
 import sys
 from unittest.mock import AsyncMock, patch
 
-import httpx
 import pytest
+from langchain_core.messages import AIMessage
 
-from app.providers.openai_compat import (
+from app.providers.langchain_llm import (
     LLMRateLimitError,
     LLMResponseError,
     LLMTimeoutError,
@@ -20,110 +20,56 @@ if sys.platform == "win32":
 FAKE_MESSAGES = [{"role": "user", "content": "hi"}]
 FAKE_TOOLS = []
 
-GOOD_RESPONSE = {
-    "choices": [{
-        "message": {"content": "Hello!", "tool_calls": None},
-    }],
-}
 
-
-def _make_response(status_code=200, json_data=None):
-    resp = httpx.Response(
-        status_code=status_code,
-        json=json_data or GOOD_RESPONSE,
-        request=httpx.Request("POST", "http://test/"),
-    )
-    return resp
+def _mock_model(response=None, side_effect=None):
+    """Return a mock that patches get_chat_model and its ainvoke."""
+    model = AsyncMock()
+    if side_effect:
+        model.ainvoke = AsyncMock(side_effect=side_effect)
+    else:
+        model.ainvoke = AsyncMock(return_value=response)
+    model.bind_tools = lambda tools: model
+    return model
 
 
 # -------------------------------------------------------------------
 # Timeout
 # -------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_timeout_retries_once_then_succeeds():
-    mock_client = AsyncMock()
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(side_effect=[
-        httpx.TimeoutException("timeout"),
-        _make_response(200),
-    ])
-
-    with patch("app.providers.openai_compat.httpx.AsyncClient", return_value=mock_client):
-        result = await call_llm(FAKE_MESSAGES, FAKE_TOOLS)
-
-    assert result["reply_text"] == "Hello!"
-    assert mock_client.post.call_count == 2
-
-
-@pytest.mark.asyncio
-async def test_timeout_retries_once_then_raises():
-    mock_client = AsyncMock()
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(side_effect=[
-        httpx.TimeoutException("timeout"),
-        httpx.TimeoutException("timeout again"),
-    ])
-
-    with patch("app.providers.openai_compat.httpx.AsyncClient", return_value=mock_client):
+async def test_timeout_raises_llm_timeout_error():
+    model = _mock_model(side_effect=TimeoutError("timed out"))
+    with patch("app.providers.langchain_llm.get_chat_model", return_value=model):
         with pytest.raises(LLMTimeoutError):
             await call_llm(FAKE_MESSAGES, FAKE_TOOLS)
 
-    assert mock_client.post.call_count == 2
+
+@pytest.mark.asyncio
+async def test_httpx_timeout_raises_llm_timeout_error():
+    import httpx
+    model = _mock_model(side_effect=httpx.TimeoutException("timeout"))
+    with patch("app.providers.langchain_llm.get_chat_model", return_value=model):
+        with pytest.raises(LLMTimeoutError):
+            await call_llm(FAKE_MESSAGES, FAKE_TOOLS)
 
 
 # -------------------------------------------------------------------
-# Rate limit (429)
+# Rate limit
 # -------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_rate_limit_retries_then_succeeds():
-    mock_client = AsyncMock()
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(side_effect=[
-        _make_response(429, {"error": "rate limited"}),
-        _make_response(200),
-    ])
-
-    with (
-        patch("app.providers.openai_compat.httpx.AsyncClient", return_value=mock_client),
-        patch("app.providers.openai_compat.RATE_LIMIT_WAIT_SECONDS", 0),
-    ):
-        result = await call_llm(FAKE_MESSAGES, FAKE_TOOLS)
-
-    assert result["reply_text"] == "Hello!"
-    assert mock_client.post.call_count == 2
-
-
-@pytest.mark.asyncio
-async def test_rate_limit_exhausts_retries():
-    mock_client = AsyncMock()
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(return_value=_make_response(429, {"error": "rate limited"}))
-
-    with (
-        patch("app.providers.openai_compat.httpx.AsyncClient", return_value=mock_client),
-        patch("app.providers.openai_compat.RATE_LIMIT_WAIT_SECONDS", 0),
-    ):
+async def test_rate_limit_raises_llm_rate_limit_error():
+    model = _mock_model(side_effect=Exception("Error code: 429 rate limit exceeded"))
+    with patch("app.providers.langchain_llm.get_chat_model", return_value=model):
         with pytest.raises(LLMRateLimitError):
             await call_llm(FAKE_MESSAGES, FAKE_TOOLS)
 
-    assert mock_client.post.call_count == 3  # 1 + 2 retries
-
 
 # -------------------------------------------------------------------
-# HTTP errors (non-429)
+# Generic errors
 # -------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_http_500_raises_response_error():
-    mock_client = AsyncMock()
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(return_value=_make_response(500, {"error": "server error"}))
-
-    with patch("app.providers.openai_compat.httpx.AsyncClient", return_value=mock_client):
+async def test_generic_error_raises_response_error():
+    model = _mock_model(side_effect=Exception("Internal server error"))
+    with patch("app.providers.langchain_llm.get_chat_model", return_value=model):
         with pytest.raises(LLMResponseError):
             await call_llm(FAKE_MESSAGES, FAKE_TOOLS)
 
@@ -132,57 +78,51 @@ async def test_http_500_raises_response_error():
 # Successful response parsing
 # -------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_successful_response_parsed():
-    json_data = {
-        "choices": [{
-            "message": {
-                "content": None,
-                "tool_calls": [{
-                    "id": "call_1",
-                    "function": {
-                        "name": "search_products",
-                        "arguments": '{"category": "phone"}',
-                    },
-                }],
-            },
-        }],
-    }
-    mock_client = AsyncMock()
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(return_value=_make_response(200, json_data))
+async def test_successful_text_response():
+    response = AIMessage(
+        content="Hello!",
+        usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    )
+    model = _mock_model(response=response)
+    with patch("app.providers.langchain_llm.get_chat_model", return_value=model):
+        result = await call_llm(FAKE_MESSAGES, FAKE_TOOLS)
 
-    with patch("app.providers.openai_compat.httpx.AsyncClient", return_value=mock_client):
+    assert result["reply_text"] == "Hello!"
+    assert result["tool_calls"] == []
+    assert result["prompt_tokens"] == 10
+    assert result["completion_tokens"] == 5
+
+
+@pytest.mark.asyncio
+async def test_tool_call_response():
+    response = AIMessage(
+        content="",
+        tool_calls=[{
+            "id": "call_1",
+            "name": "search_products",
+            "args": {"category": "phone"},
+            "type": "tool_call",
+        }],
+    )
+    model = _mock_model(response=response)
+    with patch("app.providers.langchain_llm.get_chat_model", return_value=model):
         result = await call_llm(FAKE_MESSAGES, FAKE_TOOLS)
 
     assert result["reply_text"] is None
     assert len(result["tool_calls"]) == 1
     assert result["tool_calls"][0]["name"] == "search_products"
     assert result["tool_calls"][0]["arguments"] == {"category": "phone"}
+    assert result["tool_calls"][0]["id"] == "call_1"
 
 
 @pytest.mark.asyncio
-async def test_malformed_tool_args_returns_empty_dict():
-    json_data = {
-        "choices": [{
-            "message": {
-                "content": None,
-                "tool_calls": [{
-                    "id": "call_1",
-                    "function": {
-                        "name": "search_products",
-                        "arguments": "not valid json{{{",
-                    },
-                }],
-            },
-        }],
-    }
-    mock_client = AsyncMock()
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(return_value=_make_response(200, json_data))
-
-    with patch("app.providers.openai_compat.httpx.AsyncClient", return_value=mock_client):
+async def test_response_with_no_usage_metadata():
+    response = AIMessage(content="Hi")
+    model = _mock_model(response=response)
+    with patch("app.providers.langchain_llm.get_chat_model", return_value=model):
         result = await call_llm(FAKE_MESSAGES, FAKE_TOOLS)
 
-    assert result["tool_calls"][0]["arguments"] == {}
+    assert result["prompt_tokens"] == 0
+    assert result["completion_tokens"] == 0
+    assert result["rate_limit_retries"] == 0
+    assert result["rate_limit_wait_s"] == 0.0

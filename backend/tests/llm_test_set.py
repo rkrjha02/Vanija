@@ -710,14 +710,14 @@ async def main():
     print(f"Policies: {len(report.loaded)} loaded, {len(report.skipped)} already there")
 
     # Monkey-patch call_llm to intercept tool calls
-    import app.providers.openai_compat as provider_mod
-    import app.agent.loop as loop_mod
+    import app.providers.langchain_llm as provider_mod
+    import app.agent.graph as graph_mod
     global _original_call_llm, _original_handlers
     _original_call_llm = provider_mod.call_llm
-    loop_mod.call_llm = _intercepting_call_llm
+    graph_mod.call_llm = _intercepting_call_llm
 
     # Wrap every tool handler to log results (for reply checking and policy section checks).
-    for name, entry in loop_mod.TOOL_HANDLERS.items():
+    for name, entry in graph_mod.TOOL_HANDLERS.items():
         _original_handlers[name] = entry["handle"]
         entry["handle"] = _make_logging_handler(name, entry["handle"])
 

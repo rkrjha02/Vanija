@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.data.models import Product
 from app.embeddings import EmbeddingError, embed_documents
-from app.embeddings.gemini import MAX_TEXTS_PER_REQUEST
+from app.embeddings.langchain_embeddings import MAX_TEXTS_PER_REQUEST
 
 logger = logging.getLogger(__name__)
 

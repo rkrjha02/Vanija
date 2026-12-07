@@ -11,8 +11,10 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
+from app.agent.loop import use_checkpointer
 from app.api.router import router
 from app.config import settings
+from app.data.checkpointer import create_checkpoint_pool, create_checkpointer
 from app.data.database import async_session
 from app.data.products import get_categories
 from app.tools.definitions import VALID_CATEGORIES
@@ -31,7 +33,13 @@ async def lifespan(app: FastAPI):
         categories = await get_categories(session)
         VALID_CATEGORIES.clear()
         VALID_CATEGORIES.extend(categories)
-    yield
+    checkpoint_pool = create_checkpoint_pool()
+    await checkpoint_pool.open()
+    use_checkpointer(create_checkpointer(checkpoint_pool))
+    try:
+        yield
+    finally:
+        await checkpoint_pool.close()
 
 
 app = FastAPI(title="Electronics Sales Agent", lifespan=lifespan)

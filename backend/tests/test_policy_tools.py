@@ -1,7 +1,7 @@
 """Tests for tool 9, search_policies. No real API calls."""
 
 import app.tools.policy_tools as policy_mod
-from app.agent.loop import _build_card
+from app.agent.cards import build_card
 from app.agent.validation import validate_tool_call
 from app.config import settings
 from app.tools.definitions import get_tool_definitions
@@ -52,7 +52,7 @@ def test_too_long_question_is_rejected():
 def test_no_card_is_built_for_policy_results():
     result = {"status": "found", "results": [
         {"document_title": "Returns Policy", "section": "Headphones", "text": "7 days."}]}
-    assert _build_card("search_policies", result) is None
+    assert build_card("search_policies", result) is None
 
 
 async def test_handler_passes_the_trimmed_question(monkeypatch):
