@@ -64,6 +64,14 @@ jobs:
           alembic upgrade head
           python -m app.data.checkpointer
 
+      # Tests that start the whole app (TestClient(app)) run main.py's startup code, which
+      # reads categories and opens the checkpoint pool on DATABASE_URL. That database needs
+      # the same tables (it stays empty otherwise), just like DATABASE_URL on a laptop.
+      - name: Run migrations and set up checkpoint tables (app database)
+        run: |
+          alembic upgrade head
+          python -m app.data.checkpointer
+
       - name: Run backend tests (LLM evals excluded)
         run: pytest
 
