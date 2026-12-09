@@ -128,12 +128,14 @@ This is expected on free tiers. The advisory lock connection (`locking.py`) also
 - **Production moved to the Ohio database:** Render's `DATABASE_URL` points to the Ohio project since the 2026-12-09 deploy (LangGraph agent loop, Langfuse tracing, evals and CI).
 - **LLM test run after deployment changes:** Replaced by the DeepEval eval suite (section 10). First full local run on 2026-12-09: 25 of 28 cases passed. The 3 failures were one real trajectory difference (`order_new_01` called `view_cart` first) and two judge rate-limit errors. After switching the judge to a Flash-Lite model, the 5 policy cases passed 5 of 5.
 
+- **Extra `view_cart` before ordering:** The agent called `view_cart` between `view_saved_addresses` and `place_order` (and once stopped without showing the Confirm button). Fixed on 2026-12-09 with one line in the prompt's order rule: call `place_order` directly, because it checks the cart itself. Both order eval cases pass.
+- **Judge 503 "high demand":** The judge now waits 30 s and retries (up to 3 times), like a 429.
+
 ## 8. Open items
 
 - **Unverified live flows:** After the 2026-12-09 deploy, the health check passed. Policy answers, cart operations, and placing and cancelling orders still need a browser check on the live site.
 - **`lock_wait_seconds`:** Not decided. Current default is 90 seconds (`config.py`).
 - **`GEMINI_FALLBACK_MODEL` default in `config.py`:** Still `gemini-2.0-flash` (retired). Every environment sets the variable, but the default should be updated.
-- **`order_new_01` eval case:** The agent calls `view_cart` before `view_saved_addresses` and `place_order`. Decide whether to tune the prompt or accept it.
 - **Judge model temperature:** The judge is created with `temperature=0`, but some Gemini models (including the current Flash-Lite judge) ignore it, so judge verdicts can vary slightly between runs.
 
 ## 9. Lessons from the first deployment

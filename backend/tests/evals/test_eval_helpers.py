@@ -162,3 +162,16 @@ def test_judge_quota_marks_only_remaining_selected_cases(monkeypatch):
     }
     summary = evals_conftest._summary(run)
     assert (summary["cases_passed"], summary["cases_failed"], summary["cases_not_run"]) == (1, 0, 3)
+
+
+def test_judge_retries_503_overloaded_but_not_other_errors():
+    from tests.evals.judge import MAX_429_RETRIES, OVERLOADED_WAIT_S, GeminiJudge
+    judge = GeminiJudge.__new__(GeminiJudge)  # skip load_model: no API client needed
+    judge.retries_429 = judge.retries_503 = 0
+    busy = Exception("503 UNAVAILABLE. This model is currently experiencing high demand.")
+    assert judge._check_retry(busy, 0) == OVERLOADED_WAIT_S
+    assert judge.retries_503 == 1 and judge.retries_429 == 0
+    with pytest.raises(Exception):
+        judge._check_retry(busy, MAX_429_RETRIES)  # last attempt: give up
+    with pytest.raises(ValueError):
+        judge._check_retry(ValueError("bad schema"), 0)

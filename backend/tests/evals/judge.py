@@ -12,6 +12,7 @@ JUDGE_TIMEOUT_S = 60
 MAX_429_RETRIES = 3
 DEFAULT_429_WAIT_S = 60.0
 EXTRA_WAIT_S = 1.0
+OVERLOADED_WAIT_S = 30.0  # a 503 gives no retry delay
 
 # Gemini's 429 text names the wait, e.g. "'retryDelay': '38s'" or "Please retry in 38.2s".
 RETRY_DELAY = re.compile(r"retryDelay'?\"?\s*:\s*'?\"?(\d+(?:\.\d+)?)s|retry in (\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
@@ -32,6 +33,12 @@ def is_rate_limit(error: Exception) -> bool:
     return "RateLimit" in type(error).__name__ or "429" in text or "RESOURCE_EXHAUSTED" in text
 
 
+def is_overloaded(error: Exception) -> bool:
+    """Google's temporary 503 ("model is experiencing high demand"): worth waiting and retrying."""
+    text = str(error)
+    return "503" in text or "UNAVAILABLE" in text
+
+
 def judge_wait_seconds(error: Exception) -> float:
     """The delay Gemini gives in its error, else 60 s; plus 1 s."""
     match = RETRY_DELAY.search(str(error))
@@ -43,6 +50,7 @@ class GeminiJudge(DeepEvalBaseLLM):
     def __init__(self):
         self.calls = 0
         self.retries_429 = 0
+        self.retries_503 = 0
         super().__init__(judge_model_name())
 
     def load_model(self):
@@ -66,7 +74,12 @@ class GeminiJudge(DeepEvalBaseLLM):
 
     def _check_retry(self, error: Exception, attempt: int) -> float:
         """Return how long to wait before retrying, or raise if retrying will not help."""
-        if not is_rate_limit(error) or attempt == MAX_429_RETRIES:
+        if attempt == MAX_429_RETRIES:
+            raise error
+        if is_overloaded(error) and not is_rate_limit(error):
+            self.retries_503 += 1
+            return OVERLOADED_WAIT_S
+        if not is_rate_limit(error):
             raise error
         if DAILY_LIMIT.search(str(error)):
             raise JudgeDailyQuotaReached("Gemini judge daily quota reached") from error
