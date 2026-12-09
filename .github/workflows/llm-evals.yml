@@ -1,0 +1,95 @@
+name: llm-evals
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly, Sunday 02:00 IST (Saturday 20:30 UTC). One run uses about 115k of Groq's
+    # 200k free daily tokens, so it does not run more often.
+    - cron: "30 20 * * 6"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: llm-evals
+  cancel-in-progress: false
+
+jobs:
+  evals:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        # Same Postgres major (18) and pgvector (0.8.7) as the Neon databases. Never Neon in CI.
+        image: pgvector/pgvector:0.8.7-pg18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: vanija_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DEEPEVAL_TELEMETRY_OPT_OUT: "YES"
+      DEEPEVAL_DISABLE_DOTENV: "1"
+      # Throwaway container databases, no password. DATABASE_URL must differ from
+      # TEST_DATABASE_URL (tests/db_guard.py); the evals only use TEST_DATABASE_URL.
+      DATABASE_URL: postgresql+psycopg://postgres@localhost:5432/postgres
+      TEST_DATABASE_URL: postgresql+psycopg://postgres@localhost:5432/vanija_test
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_MODEL: ${{ vars.GROQ_MODEL }}
+      GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL }}
+      EVAL_JUDGE_MODEL: ${{ vars.EVAL_JUDGE_MODEL }}
+      # An unset variable would arrive as an empty string, so these fall back to the
+      # same values as config.py's defaults.
+      GROQ_BASE_URL: ${{ vars.GROQ_BASE_URL || 'https://api.groq.com/openai/v1' }}
+      EMBEDDING_PROVIDER: ${{ vars.EMBEDDING_PROVIDER || 'gemini' }}
+      EMBEDDING_MODEL: ${{ vars.EMBEDDING_MODEL || 'gemini-embedding-2' }}
+      EMBEDDING_DIMENSIONS: ${{ vars.EMBEDDING_DIMENSIONS || '768' }}
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.14.7"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-eval.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-eval.txt
+
+      - name: Generate test-only secrets
+        run: |
+          jwt_secret=$(python -c "import secrets; print(secrets.token_urlsafe(64))")
+          echo "::add-mask::$jwt_secret"
+          echo "JWT_SECRET_KEY=$jwt_secret" >> "$GITHUB_ENV"
+
+      - name: Prepare the test database (migrations, checkpointer, products, embeddings, policies)
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+        run: |
+          alembic upgrade head
+          python -m app.data.checkpointer
+          python seed_data.py
+          python -m app.ingest_products
+          python -m app.ingest
+
+      - name: Run LLM evals
+        run: pytest -m llm_eval
+
+      - name: Upload eval results
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: llm-eval-results
+          path: backend/results/evals/
+          if-no-files-found: warn
