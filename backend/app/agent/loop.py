@@ -9,6 +9,7 @@ from langgraph.types import Command
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.graph import AWAIT_BUTTON, FIXED_ROUND_LIMIT_MSG, build_graph, press_button
+from app.agent.tracing import tracing_config
 from app.config import settings
 from app.data.conversations import get_or_create_conversation
 from app.data.messages import get_recent_messages, save_message
@@ -29,11 +30,13 @@ def _get_graph():
     return _graph
 
 
-def _config(conversation_id: int, session: AsyncSession) -> dict:
+def _config(conversation_id: int, session: AsyncSession, customer_id: str) -> dict:
     return {
         "configurable": {"thread_id": f"conv-{conversation_id}", "session": session},
         # One round = one call_llm step + one execute_tools step.
         "recursion_limit": 2 * settings.max_rounds,
+        # Langfuse callbacks and user/session IDs; empty when tracing is off.
+        **tracing_config(customer_id, conversation_id),
     }
 
 
@@ -51,7 +54,7 @@ async def run_agent_loop(
     recent = await get_recent_messages(session, conv_id, settings.recent_messages_count)
 
     graph = _get_graph()
-    config = _config(conv_id, session)
+    config = _config(conv_id, session, customer_id)
     turn_start = {
         "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), HumanMessage(content=message_text)],
         "customer_id": customer_id,
@@ -84,7 +87,7 @@ async def resume_after_button(session: AsyncSession, customer_id: str, tap: dict
     """
     conversation = await get_or_create_conversation(session, customer_id)
     graph = _get_graph()
-    config = _config(conversation["id"], session)
+    config = _config(conversation["id"], session, customer_id)
 
     snapshot = await graph.aget_state(config)
     if _is_waiting_for(snapshot, customer_id, tap):

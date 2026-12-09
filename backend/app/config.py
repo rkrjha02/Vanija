@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     # Gemini fallback (used when Groq is unavailable)
     gemini_fallback_model: str = "gemini-2.0-flash"
 
+    # LLM evals: the Gemini model that judges faithfulness. Empty = use gemini_fallback_model.
+    eval_judge_model: str = ""
+
     # Agent loop
     max_rounds: int = 5
     lock_wait_seconds: int = 90
@@ -107,6 +110,11 @@ class Settings(BaseSettings):
 
     # CORS
     allowed_origins: str = ""
+
+    # Langfuse tracing (optional; tracing is off when the keys are empty)
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    langfuse_base_url: str = "https://cloud.langfuse.com"
 
 
 settings = Settings()

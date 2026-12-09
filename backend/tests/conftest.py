@@ -51,6 +51,16 @@ TEST_PRODUCTS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def no_langfuse_tracing(monkeypatch):
+    """Code tests never send traces, even when .env has real Langfuse keys."""
+    import app.agent.tracing as tracing_mod
+    monkeypatch.setattr(settings, "langfuse_public_key", "")
+    monkeypatch.setattr(settings, "langfuse_secret_key", "")
+    monkeypatch.setattr(tracing_mod, "_handler", None)
+    monkeypatch.setattr(tracing_mod, "_build_failed", False)
+
+
 @pytest.fixture(scope="session")
 def engine():
     if not settings.test_database_url:

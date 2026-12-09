@@ -165,7 +165,7 @@ def record_button(monkeypatch, name, *results):
 
 
 async def thread_state(session):
-    return await loop_mod._get_graph().aget_state(loop_mod._config(1, session))
+    return await loop_mod._get_graph().aget_state(loop_mod._config(1, session, CUSTOMER))
 
 
 # ── The loop itself ──
