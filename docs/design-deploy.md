@@ -34,7 +34,7 @@ Render and Cloudflare Pages deploy from the `main` branch. Pushing to `dev` (or 
 - **Build command:** `pip install -r requirements.txt`
 - **Start command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
 - **Root directory (Render setting):** `backend/`
-- **Python version:** `PYTHON_VERSION=3.13.17` is pinned in Render's environment variables. This is the fully qualified version the tests were developed and run on (also the local venv and CI).
+- **Python version:** `PYTHON_VERSION=3.14.7` is pinned in Render's environment variables. This is the fully qualified version the tests were developed and run on (also the local venv and CI).
 - Render sets the `PORT` environment variable automatically. The start command passes it to uvicorn with `--port $PORT`. No code change needed.
 - No `--reload` in production.
 - `run.py` is for local development only. Render uses the start command directly. On Windows, plain `uvicorn` fails (psycopg cannot use the `ProactorEventLoop`); `run.py` sets the selector event loop.
@@ -56,7 +56,7 @@ Render and Cloudflare Pages deploy from the `main` branch. Pushing to `dev` (or 
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` | Needed for the admin login |
 | `ALLOWED_ORIGINS` | The Cloudflare Pages domain (e.g. `https://vanija.pages.dev`) |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Optional. Empty keys mean tracing is off. |
-| `PYTHON_VERSION` | `3.13.17` |
+| `PYTHON_VERSION` | `3.14.7` |
 
 **Do not set `GROQ_BASE_URL` on Render (or in CI).** The Groq SDK used by LangChain reads `GROQ_BASE_URL` from the environment and adds `/openai/v1/chat/completions` itself, so the value `https://api.groq.com/openai/v1` makes every Groq call fail with 404, and the app silently answers through the Gemini fallback (lesson 6). The app's own `groq_base_url` setting is only used by the old `providers/openai_compat.py` adapter.
 
@@ -156,7 +156,7 @@ This is expected on free tiers. The advisory lock connection (`locking.py`) also
 
 - **Database in CI:** a throwaway `pgvector/pgvector:0.8.7-pg18` service container (trust auth, no password), with two databases: `vanija_test` (`TEST_DATABASE_URL`) and `postgres` (`DATABASE_URL`). Neon is never used in CI.
 - **Generated in the run:** `JWT_SECRET_KEY` (random, masked). The admin test credentials come from `tests/conftest.py`.
-- **Versions:** Python 3.13.17, Node 24.4.1. Actions pinned to exact releases (`checkout@v7.0.1`, `setup-python@v7.1.0`, `setup-node@v7.2.0`, `upload-artifact@v7.0.2`).
+- **Versions:** Python 3.14.7, Node 24.4.1. Actions pinned to exact releases (`checkout@v7.0.1`, `setup-python@v7.1.0`, `setup-node@v7.2.0`, `upload-artifact@v7.0.2`).
 - **Scheduled and manual runs need the file on `main`:** GitHub runs the weekly schedule, and shows the **Run workflow** button, only for workflow files on the default branch (`main`).
 - **Repository secrets:** `GROQ_API_KEY`, `GEMINI_API_KEY`.
 - **Repository variables:** `GROQ_MODEL`, `GEMINI_FALLBACK_MODEL`, `EVAL_JUDGE_MODEL`, `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`.

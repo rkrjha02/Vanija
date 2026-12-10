@@ -8,7 +8,7 @@ __pycache__/
 
 # Virtual environment
 .venv/
-.venv-314/
+.venv-313/
 
 # IDE
 .vscode/
