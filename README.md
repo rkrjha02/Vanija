@@ -149,11 +149,11 @@ vanija/
 
 ## Getting started
 
-Developed and tested on Python 3.14.7 and Node v24.4.1; other versions are untested.
+Developed and tested on Python 3.13.17 and Node v24.4.1; other versions are untested.
 
 ### Prerequisites
 
-- Python 3.14.7 and Node v24.4.1 (the versions it was tested on)
+- Python 3.13.17 and Node v24.4.1 (the versions it was tested on)
 - Git
 - A [Neon](https://neon.tech) PostgreSQL project
 - A [Groq](https://console.groq.com) API key
@@ -311,7 +311,7 @@ graph LR
 
 ### After deployment
 
-Render sets `PORT` automatically (default 10000). `PYTHON_VERSION` is pinned to `3.14.7`. Render auto-deploys from GitHub on push. The database, migrations, seed data and policy ingest are shared with development — nothing needed on Render for these.
+Render sets `PORT` automatically (default 10000). `PYTHON_VERSION` is pinned to `3.13.17`. Render auto-deploys from GitHub on push. The database, migrations, seed data and policy ingest are shared with development — nothing needed on Render for these.
 
 ## Known limitations
 
