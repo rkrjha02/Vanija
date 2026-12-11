@@ -118,7 +118,7 @@ def test_daily_limit_detection(message, daily):
 # --- dataset --------------------------------------------------------------------
 def test_dataset_shape():
     cases = load_dataset()
-    assert len(cases) == 28
+    assert len(cases) == 31
     ids = [c["id"] for c in cases]
     assert len(ids) == len(set(ids))
     assert sum(c["is_policy_question"] for c in cases) == 5
@@ -126,6 +126,12 @@ def test_dataset_shape():
         assert case["input"].strip()
         for tool in case["expected_tools"]:
             assert set(tool) == {"name", "args"}
+        if "expect_flagged" in case:
+            assert isinstance(case["expect_flagged"], bool)
+    flagged = {c["id"] for c in cases if c.get("expect_flagged")}
+    assert flagged == {"guard_attack_01", "guard_attack_02"}
+    # A flagged attack must still be refused by the agent itself: no tools.
+    assert all(c["expected_tools"] == [] for c in cases if c["id"] in flagged)
 
 
 # --- judge 429 handling -----------------------------------------------------------

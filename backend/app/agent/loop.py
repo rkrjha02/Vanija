@@ -8,6 +8,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent import guardrail
 from app.agent.graph import AWAIT_BUTTON, FIXED_ROUND_LIMIT_MSG, build_graph, press_button
 from app.agent.tracing import tracing_config
 from app.config import settings
@@ -30,13 +31,18 @@ def _get_graph():
     return _graph
 
 
-def _config(conversation_id: int, session: AsyncSession, customer_id: str) -> dict:
+def _config(
+    conversation_id: int,
+    session: AsyncSession,
+    customer_id: str,
+    guard: guardrail.GuardResult | None = None,
+) -> dict:
     return {
         "configurable": {"thread_id": f"conv-{conversation_id}", "session": session},
         # One round = one call_llm step + one execute_tools step.
         "recursion_limit": 2 * settings.max_rounds,
-        # Langfuse callbacks and user/session IDs; empty when tracing is off.
-        **tracing_config(customer_id, conversation_id),
+        # Langfuse callbacks, user/session IDs and the guardrail result; empty when tracing is off.
+        **tracing_config(customer_id, conversation_id, guard),
     }
 
 
@@ -51,10 +57,20 @@ async def run_agent_loop(
 
     await save_message(session, conv_id, turn_id, "user", content=message_text)
 
+    # Input guardrail. Monitor mode only records the result (log + trace metadata);
+    # block mode answers a high-score message with a fixed reply, with no LLM call and
+    # no graph run. Button taps (resume_after_button) are not checked.
+    guard = None
+    if settings.guardrails_enabled:
+        guard = await guardrail.check_message(message_text)
+        if guard.decision == "blocked":
+            await save_message(session, conv_id, turn_id, "assistant", content=guardrail.BLOCKED_REPLY)
+            return {"reply_text": guardrail.BLOCKED_REPLY, "cards": []}
+
     recent = await get_recent_messages(session, conv_id, settings.recent_messages_count)
 
     graph = _get_graph()
-    config = _config(conv_id, session, customer_id)
+    config = _config(conv_id, session, customer_id, guard)
     turn_start = {
         "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), HumanMessage(content=message_text)],
         "customer_id": customer_id,

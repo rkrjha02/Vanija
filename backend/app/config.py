@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from pydantic import model_validator
@@ -110,6 +111,18 @@ class Settings(BaseSettings):
 
     # CORS
     allowed_origins: str = ""
+
+    # Input guardrail: Llama Prompt Guard 2 on Groq scores each customer message (0 to 1)
+    # for prompt injection / jailbreak. Uses GROQ_API_KEY; its quota is separate from the chat model's.
+    guardrails_enabled: bool = True
+    # "monitor": score >= threshold is only logged ("flagged"); the turn continues normally.
+    # "block": score >= threshold gets the fixed blocked reply, with no LLM call.
+    # Monitor is the default because ordinary shop messages ("ignore the previous one,
+    # show me laptops") can score as high as real attacks.
+    guardrail_mode: Literal["monitor", "block"] = "monitor"
+    prompt_guard_model: str = "meta-llama/llama-prompt-guard-2-86m"
+    prompt_guard_threshold: float = 0.9
+    prompt_guard_timeout_seconds: float = 3
 
     # Langfuse tracing (optional; tracing is off when the keys are empty)
     langfuse_public_key: str = ""

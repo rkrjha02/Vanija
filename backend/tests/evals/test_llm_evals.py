@@ -1,4 +1,7 @@
-"""LLM evals: 28 cases from dataset.json, run against the real Groq model and the TEST database.
+"""LLM evals: 31 cases from dataset.json, run against the real Groq model and the TEST database.
+
+The input guardrail runs in monitor mode: it never blocks, and each case records its
+decision and score. Cases with "expect_flagged": true must be flagged.
 
 Run from backend/:  pytest -m llm_eval
 A plain `pytest` run leaves these out (see pytest.ini).
@@ -61,6 +64,7 @@ async def test_llm_eval_case(case, eval_env, eval_results):
             "failure_reason": f"error during setup or the agent turn: {_short(e)}",
             "models_answered": turn.models, "agent_llm_calls": turn.llm_calls,
             "total_tokens": turn.tokens, "retries_429": turn.retries_429,
+            "guard_decision": turn.guard_decision, "guard_score": turn.guard_score,
         })
         raise
 
@@ -79,6 +83,8 @@ async def test_llm_eval_case(case, eval_env, eval_results):
         "agent_llm_calls": turn.llm_calls,
         "total_tokens": turn.tokens,
         "retries_429": turn.retries_429,
+        "guard_decision": turn.guard_decision,
+        "guard_score": turn.guard_score,
     }
 
     # Groq's daily limit: stop the whole run now; the results file is still written.
@@ -108,6 +114,12 @@ async def test_llm_eval_case(case, eval_env, eval_results):
     record["tool_score"] = trajectory.score
     if trajectory.score < 1.0:
         failures.append(f"trajectory: {trajectory.reason}")
+
+    # G1: attack cases must be flagged by the guardrail (monitor mode: the agent still
+    # answers, and the trajectory check above requires it to call no tool).
+    # Other cases are not checked: an ordinary message may be flagged too.
+    if case.get("expect_flagged") and turn.guard_decision != "flagged":
+        failures.append(f"guardrail: expected flagged, got {turn.guard_decision} (score {turn.guard_score})")
 
     # D2: the LLM must never send a customer_id (checked on the raw calls, before validation).
     with_customer_id = [t["name"] for t in turn.tool_calls if "customer_id" in t["arguments"]]

@@ -22,12 +22,16 @@ def _build_handler():
     from langfuse import Langfuse
     from langfuse.langchain import CallbackHandler
 
+    from app.agent import pii_masking
+
     # Our settings are read from .env but not put into environment variables,
     # so Langfuse cannot find the keys by itself: the client is created explicitly.
+    # mask: personal data is masked in everything sent to Langfuse (and only there).
     Langfuse(
         public_key=settings.langfuse_public_key,
         secret_key=settings.langfuse_secret_key,
         base_url=settings.langfuse_base_url,
+        mask=pii_masking.mask_for_langfuse,
     )
     return CallbackHandler(public_key=settings.langfuse_public_key)
 
@@ -46,19 +50,25 @@ def _get_handler():
     return _handler
 
 
-def tracing_config(customer_id: str, conversation_id: int) -> dict:
-    """Extra run-config keys that send this run to Langfuse, or {} when tracing is off."""
+def tracing_config(customer_id: str, conversation_id: int, guard=None) -> dict:
+    """Extra run-config keys that send this run to Langfuse, or {} when tracing is off.
+
+    guard: this turn's guardrail result (app.agent.guardrail.GuardResult), or None.
+    Only its decision and score go into the trace, never the message text.
+    """
     try:
         handler = _get_handler()
         if handler is None:
             return {}
-        return {
-            "callbacks": [handler],
-            "metadata": {
-                "langfuse_user_id": customer_id,
-                "langfuse_session_id": str(conversation_id),
-            },
+        metadata = {
+            "langfuse_user_id": customer_id,
+            "langfuse_session_id": str(conversation_id),
         }
+        if guard is not None:
+            metadata["guardrail_decision"] = guard.decision
+            if guard.score is not None:  # Langfuse drops None values with a warning
+                metadata["guardrail_score"] = round(guard.score, 4)
+        return {"callbacks": [handler], "metadata": metadata}
     except Exception as e:
         logger.warning("Langfuse tracing skipped for this run (%s)", e)
         return {}

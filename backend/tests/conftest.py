@@ -61,6 +61,17 @@ def no_langfuse_tracing(monkeypatch):
     monkeypatch.setattr(tracing_mod, "_build_failed", False)
 
 
+@pytest.fixture(autouse=True)
+def no_prompt_guard(request, monkeypatch):
+    """Code tests never call Prompt Guard, even when .env has a real GROQ_API_KEY.
+
+    Guardrail tests turn it back on with a mocked detector. The LLM evals keep it on.
+    """
+    if request.node.get_closest_marker("llm_eval"):
+        return
+    monkeypatch.setattr(settings, "guardrails_enabled", False)
+
+
 @pytest.fixture(scope="session")
 def engine():
     if not settings.test_database_url:

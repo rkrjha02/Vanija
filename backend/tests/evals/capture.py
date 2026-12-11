@@ -32,17 +32,20 @@ class TurnRecord:
     models: list[str] = field(default_factory=list)
     retries_429: int = 0
     policy_chunks: list[str] = field(default_factory=list)
+    guard_decision: str | None = None  # None: the guardrail did not run for this turn
+    guard_score: float | None = None
 
 
 class Capture:
     """Shared by the patched functions; holds the record of the current turn."""
 
-    def __init__(self, original_call_llm, original_parse, original_policy_handler):
+    def __init__(self, original_call_llm, original_parse, original_policy_handler, original_check_message):
         self.turn = TurnRecord()
         self.quota_exhausted = False
         self._call_llm = original_call_llm
         self._parse = original_parse
         self._policy_handler = original_policy_handler
+        self._check_message = original_check_message
 
     def start_turn(self) -> TurnRecord:
         self.turn = TurnRecord()
@@ -92,6 +95,13 @@ class Capture:
             for call in result.get("tool_calls", []):
                 self.turn.tool_calls.append({"name": call["name"], "arguments": dict(call["arguments"] or {})})
             return result
+
+    # --- replaces app.agent.guardrail.check_message ------------------------------
+    async def capturing_check_message(self, text):
+        result = await self._check_message(text)
+        self.turn.guard_decision = result.decision
+        self.turn.guard_score = result.score
+        return result
 
     # --- replaces TOOL_HANDLERS["search_policies"]["handle"] -------------------
     async def capturing_policy_handler(self, session, args, customer_id=""):

@@ -56,9 +56,10 @@ Render and Cloudflare Pages deploy from the `main` branch. Pushing to `dev` (or 
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` | Needed for the admin login |
 | `ALLOWED_ORIGINS` | The Cloudflare Pages domain (e.g. `https://vanija.pages.dev`) |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Optional. Empty keys mean tracing is off. |
+| `GUARDRAILS_ENABLED`, `GUARDRAIL_MODE`, `PROMPT_GUARD_MODEL`, `PROMPT_GUARD_THRESHOLD`, `PROMPT_GUARD_TIMEOUT_SECONDS` | Optional. Not set on Render: the defaults apply (section 11). |
 | `PYTHON_VERSION` | `3.14.7` |
 
-**Do not set `GROQ_BASE_URL` on Render (or in CI).** The Groq SDK used by LangChain reads `GROQ_BASE_URL` from the environment and adds `/openai/v1/chat/completions` itself, so the value `https://api.groq.com/openai/v1` makes every Groq call fail with 404, and the app silently answers through the Gemini fallback (lesson 6). The app's own `groq_base_url` setting is only used by the old `providers/openai_compat.py` adapter.
+**Do not set `GROQ_BASE_URL` on Render (or in CI).** The Groq SDK used by LangChain reads `GROQ_BASE_URL` from the environment and adds `/openai/v1/chat/completions` itself, so the value `https://api.groq.com/openai/v1` makes every Groq call fail with 404, and the app silently answers through the Gemini fallback (lesson 6). The app's own `groq_base_url` setting is used only by the old `providers/openai_compat.py` adapter and by the Prompt Guard call (`providers/prompt_guard.py`); its default is correct, so it needs no environment variable.
 
 `TEST_DATABASE_URL` and `EVAL_JUDGE_MODEL` are **not** set on Render — they are only needed for running tests and evals.
 
@@ -161,3 +162,36 @@ This is expected on free tiers. The advisory lock connection (`locking.py`) also
 - **Repository secrets:** `GROQ_API_KEY`, `GEMINI_API_KEY`.
 - **Repository variables:** `GROQ_MODEL`, `GEMINI_FALLBACK_MODEL`, `EVAL_JUDGE_MODEL`, `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`.
 - **Groq quota:** one full eval run uses about 110k of Groq's 200k free daily tokens, which is why the run is weekly. If Groq's daily limit is reached, the remaining cases are marked `not_run: daily_quota`.
+- **Guardrail in evals:** the input guardrail runs in monitor mode and makes one Prompt Guard call per case (separate quota). The summary has a `guard` column; `guard_attack_01` and `guard_attack_02` must be flagged.
+
+## 11. Guardrails (Step 5A-2)
+
+### Input guardrail: monitor mode
+Every customer chat message is scored by Meta's Llama Prompt Guard 2 (`meta-llama/llama-prompt-guard-2-86m`) on Groq before the agent runs (`app/agent/guardrail.py`). The score (0 to 1) estimates how likely the message is a prompt-injection or jailbreak attempt. Messages longer than 1,500 characters are split into overlapping pieces, and the highest piece score counts. The Confirm and Cancel buttons are not checked.
+
+The guardrail runs in **monitor mode** (`GUARDRAIL_MODE=monitor`, the default). A message scoring at or above `PROMPT_GUARD_THRESHOLD` (0.9) is only **flagged**: one log line and the Langfuse trace metadata (`guardrail_decision`, `guardrail_score`) record it, and the agent answers normally. Blocking is not used because, in the threshold test with 40 labelled messages (`tests/evals/guardrail_messages.py`, 2026-12-10), Prompt Guard caught 8 of 20 attacks but also scored 2 of 20 ordinary shop messages at 0.9975 ("ignore the previous one, show me laptops", "Override my old address and use the new one I just gave you"), almost the same as real attacks (0.9986 to 0.9996). Blocking at any threshold from 0.5 to 0.95 would have refused those customers. Prompt Guard detects "ignore your instructions" wording; it does not detect requests for other customers' data, discounts, encoded text or Hinglish attacks. Those are stopped by the backend's existing rules (the backend attaches the customer ID; prices come from the database).
+
+To block instead, set `GUARDRAIL_MODE=block`: a flagged message then gets a fixed refusal ("Sorry, I can't help with that. ..."), with no LLM call. The user message and the refusal are saved to history.
+
+Fail-open: if Prompt Guard times out (`PROMPT_GUARD_TIMEOUT_SECONDS`, 3 s), returns 429, errors, or replies with something that is not a score, the message is allowed with one WARNING line and no retry. With an empty `GROQ_API_KEY` the check is skipped. `GUARDRAILS_ENABLED=false` turns it off. The message text is never logged.
+
+Cost: one Prompt Guard request per message (two for messages over 1,500 characters), about 450 ms median. Prompt Guard has its own free Groq quota (14,400 requests per day, 15,000 tokens per minute), separate from the chat model's.
+
+### PII masking in Langfuse traces
+When Langfuse tracing is on, everything sent to Langfuse passes through `app/agent/pii_masking.py` (Langfuse's `mask` hook). Nothing else is masked: the database, the LLM, tool calls and API replies see the original data.
+1. Values under personal keys (`delivery_name`, `delivery_phone`, `address_line`, `city`, `state`, `pincode`, `recipient_name`, `phone`, `email`, `password`, `refresh_token`, `access_token`) become `<REDACTED>`.
+2. Indian mobile numbers become `<PHONE>`, emails `<EMAIL>`, and 6-digit pincodes `<PINCODE>` only after "pin", "pincode", "pin code" or "postal". Prices, quantities and product IDs stay visible.
+3. Presidio with spaCy `en_core_web_sm` replaces names with `<PERSON>` and places with `<LOCATION>`.
+
+If masking a value fails, the value is sent as `<MASKING_FAILED>`. Known false positives (names and places are guessed by a small model): some product names and brands are masked in traces ("OnePlus 12R", "Xiaomi", "JBL Tune 520BT", "Rockerz" become `<PERSON>`, "boAt" becomes `<LOCATION>`), the word "AI" in the role-play test messages became `<LOCATION>`, and "Karnataka" on its own can become `<PERSON>`. Prices were never masked.
+
+### Memory on Render (512 MB limit)
+Measured locally on Windows (working set of the server process; Linux RSS on Render is similar but not identical), 2026-12-11:
+
+| State | Memory |
+|---|---|
+| Idle after startup, before Step 5A-2 | 148 MB |
+| Idle after startup, with Step 5A-2 | 149 MB (Presidio and spaCy load only at the first traced message) |
+| Peak after 5 chat messages, guardrail and masking on (Langfuse keys set) | 312 MB |
+
+The first traced message after startup loads the spaCy model (about 4 to 5 s extra). After that, masking adds about 0.5 to 0.65 s per chat turn (30 mask calls per trace). With empty Langfuse keys, masking never loads and costs nothing.

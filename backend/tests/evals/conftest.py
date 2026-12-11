@@ -93,6 +93,7 @@ async def eval_env():
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     import app.agent.graph as graph_mod
+    import app.agent.guardrail as guardrail_mod
     import app.agent.loop as loop_mod
     import app.agent.tracing as tracing_mod
     import seed_data
@@ -162,16 +163,24 @@ async def eval_env():
         mp.setattr(tracing_mod, "_build_failed", False)
         assert tracing_config("eval", 0) == {}, "Langfuse tracing must be off during evals"
 
-        # 5. Groq only (no fallback), and capture of tool calls, tokens, 429s, policy chunks.
+        # 5. Groq only (no fallback), and capture of tool calls, tokens, 429s, policy chunks
+        #    and the guardrail decision.
         capture = Capture(
             original_call_llm=langchain_llm.call_llm,
             original_parse=langchain_llm._parse_response,
             original_policy_handler=ALL_HANDLERS["search_policies"]["handle"],
+            original_check_message=guardrail_mod.check_message,
         )
         mp.setattr(langchain_llm, "get_chat_model", capture.groq_only_chat_model)
         mp.setattr(langchain_llm, "_parse_response", capture.recording_parse)
         mp.setattr(graph_mod, "call_llm", capture.capturing_call_llm)
         mp.setitem(ALL_HANDLERS["search_policies"], "handle", capture.capturing_policy_handler)
+        mp.setattr(guardrail_mod, "check_message", capture.capturing_check_message)
+
+        # 6. The guardrail is on, in monitor mode: it records a decision but never blocks,
+        #    so every case still reaches the agent and is judged on its tools and reply.
+        mp.setattr(settings, "guardrails_enabled", True)
+        mp.setattr(settings, "guardrail_mode", "monitor")
 
         judge = GeminiJudge()
         RUN.judge_model = judge.get_model_name()
@@ -259,13 +268,21 @@ def _fmt(value, spec: str) -> str:
     return format(value, spec) if isinstance(value, (int, float)) else "-"
 
 
+def _guard(record: dict) -> str:
+    decision = record.get("guard_decision")
+    if decision is None:
+        return "-"
+    return f"{decision} {_fmt(record.get('guard_score'), '.4f')}"
+
+
 def pytest_terminal_summary(terminalreporter):
     if not RUN.records:
         return
     tr = terminalreporter
     s = _summary(RUN)
     tr.section("LLM eval summary")
-    header = f"{'case':<24}{'status':<22}{'tool':>5}{'faith':>7}{'calls':>7}{'tokens':>8}{'429s':>6}"
+    header = (f"{'case':<24}{'status':<22}{'tool':>5}{'faith':>7}{'calls':>7}{'tokens':>8}{'429s':>6}"
+              f"  {'guard':<20}")
     tr.write_line(header)
     tr.write_line("-" * len(header))
     for r in RUN.records:
@@ -274,6 +291,7 @@ def pytest_terminal_summary(terminalreporter):
             f"{_fmt(r.get('tool_score'), '.1f'):>5}"
             f"{_fmt(r.get('faithfulness_score'), '.2f'):>7}"
             f"{r.get('agent_llm_calls', 0):>7}{r.get('total_tokens', 0):>8}{r.get('retries_429', 0):>6}"
+            f"  {_guard(r):<20}"
         )
     tr.write_line("-" * len(header))
     tr.write_line(
