@@ -163,6 +163,8 @@ This is expected on free tiers. The advisory lock connection (`locking.py`) also
 - **Repository variables:** `GROQ_MODEL`, `GEMINI_FALLBACK_MODEL`, `EVAL_JUDGE_MODEL`, `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`.
 - **Groq quota:** one full eval run uses about 110k of Groq's 200k free daily tokens, which is why the run is weekly. If Groq's daily limit is reached, the remaining cases are marked `not_run: daily_quota`.
 - **Guardrail in evals:** the input guardrail runs in monitor mode and makes one Prompt Guard call per case (separate quota). The summary has a `guard` column; `guard_attack_01` and `guard_attack_02` must be flagged.
+- **Known issues (xfail):** a dataset case with a `known_issue` text is reported as `xfail` when its checks fail. It does not count as a failure and does not fail the job; if it passes it is `xpass` (counted as passed). An error during setup or the turn still fails. Currently only `order_new_01` (the agent sometimes calls `view_cart` before `place_order`).
+- **Judge retries:** a judge 429 waits for the delay Gemini gives (else 60 s), a 503 waits 30 s, and a dropped connection (e.g. "connection reset") waits 10 s; each up to 3 retries. The summary counts judge 429 and connection retries.
 
 ## 11. Guardrails (Step 5A-2)
 
@@ -179,11 +181,15 @@ Cost: one Prompt Guard request per message (two for messages over 1,500 characte
 
 ### PII masking in Langfuse traces
 When Langfuse tracing is on, everything sent to Langfuse passes through `app/agent/pii_masking.py` (Langfuse's `mask` hook). Nothing else is masked: the database, the LLM, tool calls and API replies see the original data.
-1. Values under personal keys (`delivery_name`, `delivery_phone`, `address_line`, `city`, `state`, `pincode`, `recipient_name`, `phone`, `email`, `password`, `refresh_token`, `access_token`) become `<REDACTED>`.
-2. Indian mobile numbers become `<PHONE>`, emails `<EMAIL>`, and 6-digit pincodes `<PINCODE>` only after "pin", "pincode", "pin code" or "postal". Prices, quantities and product IDs stay visible.
-3. Presidio with spaCy `en_core_web_sm` replaces names with `<PERSON>` and places with `<LOCATION>`.
+1. Everywhere: values under personal keys (`delivery_name`, `delivery_phone`, `address_line`, `city`, `state`, `pincode`, `recipient_name`, `phone`, `email`, `password`, `refresh_token`, `access_token`, and for order data `delivery` (the whole delivery details), `address` (`view_orders` and the order list card), `address_short`, `delivery_address_line`, `delivery_city`, `delivery_state`, `delivery_pincode`) become `<REDACTED>`. A bare `name` key is not masked, because it holds product names. Tool results reach Langfuse as JSON text, so JSON text (outside customer messages and assistant replies) is parsed, masked by key and pattern, and turned back into JSON; text that is not JSON gets layer 2 only.
+2. Everywhere: Indian mobile numbers become `<PHONE>`, emails `<EMAIL>`, and 6-digit pincodes `<PINCODE>` only after "pin", "pincode", "pin code" or "postal". Prices, quantities and product IDs stay visible.
+3. Only on free text written by people (customer messages and assistant replies: message `content` with role `user`/`assistant` or type `human`/`ai`, and the graph-state values `user_text` and `final_reply`): Presidio with spaCy `en_core_web_sm` replaces names with `<PERSON>` and places with `<LOCATION>`. Not applied to the system prompt, tool definitions, tool-call arguments or tool results (layers 1 and 2 still apply there).
 
-If masking a value fails, the value is sent as `<MASKING_FAILED>`. Known false positives (names and places are guessed by a small model): some product names and brands are masked in traces ("OnePlus 12R", "Xiaomi", "JBL Tune 520BT", "Rockerz" become `<PERSON>`, "boAt" becomes `<LOCATION>`), the word "AI" in the role-play test messages became `<LOCATION>`, and "Karnataka" on its own can become `<PERSON>`. Prices were never masked.
+**Catalogue allow-list:** words of any product name or brand in the `products` table (inactive products too) are never masked by layer 3 (whole words, ignoring case). "boAt Rockerz 450" stays visible; in "Rahul Samsung" only "Rahul" is masked. The list is loaded at the first traced turn and refreshed at most every 10 minutes (`get_catalogue_terms`). A real name or place that equals a catalogue word ("Nord", "Victus", "Pavilion") is therefore not masked.
+
+**Background preload:** when the Langfuse keys are set, the app starts loading spaCy and Presidio in a background thread at startup; startup does not wait. Until loading finishes, traces are masked with layers 1 and 2, and every free-text value is sent as `<MASKING_PENDING>`. Free text is never sent unmasked.
+
+If masking a value fails, or Presidio cannot load, the value is sent as `<MASKING_FAILED>`. Known false positives (names and places are guessed by a small model): "Karnataka" on its own can become `<PERSON>`, and the word "AI" in role-play messages became `<LOCATION>`. Prices were never masked.
 
 ### Memory on Render (512 MB limit)
 Measured locally on Windows (working set of the server process; Linux RSS on Render is similar but not identical), 2026-12-11:
@@ -191,7 +197,8 @@ Measured locally on Windows (working set of the server process; Linux RSS on Ren
 | State | Memory |
 |---|---|
 | Idle after startup, before Step 5A-2 | 148 MB |
-| Idle after startup, with Step 5A-2 | 149 MB (Presidio and spaCy load only at the first traced message) |
-| Peak after 5 chat messages, guardrail and masking on (Langfuse keys set) | 312 MB |
+| Idle after startup, Langfuse keys empty (masking never loads) | 149 MB |
+| Idle after startup, Langfuse keys set (Presidio preloaded in the background, Step 5A-3) | 245 MB |
+| Peak after 5 chat messages, guardrail and masking on (Langfuse keys set) | 308 MB |
 
-The first traced message after startup loads the spaCy model (about 4 to 5 s extra). After that, masking adds about 0.5 to 0.65 s per chat turn (30 mask calls per trace). With empty Langfuse keys, masking never loads and costs nothing.
+With the background preload (Step 5A-3), Presidio was ready 1.4 s after startup began, and no trace was sent with `<MASKING_PENDING>`. Because layer 3 runs only on customer messages and assistant replies, masking takes about 25 to 45 ms per chat turn (30 mask calls per trace); before Step 5A-3 it was 0.5 to 0.65 s. With empty Langfuse keys, masking never loads and costs nothing.

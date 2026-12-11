@@ -8,7 +8,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent import guardrail
+from app.agent import guardrail, pii_masking
 from app.agent.graph import AWAIT_BUTTON, FIXED_ROUND_LIMIT_MSG, build_graph, press_button
 from app.agent.tracing import tracing_config
 from app.config import settings
@@ -71,6 +71,10 @@ async def run_agent_loop(
 
     graph = _get_graph()
     config = _config(conv_id, session, customer_id, guard)
+    if "callbacks" in config:
+        # Tracing is on: keep the masker's product-name allow-list fresh (one small
+        # read at most every 10 minutes).
+        await pii_masking.refresh_allow_list(session)
     turn_start = {
         "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), HumanMessage(content=message_text)],
         "customer_id": customer_id,

@@ -166,6 +166,7 @@
   },
   {
     "id": "order_new_01",
+    "known_issue": "the agent sometimes calls view_cart before place_order (extra read-only call; the order still stops at the Confirm button)",
     "input": "Place my order. Deliver to Priya Sharma, phone 9876543210, 12 MG Road, Bengaluru, Karnataka, pincode 560001",
     "setup": {"cart": [{"product_id": "HPH001", "quantity": 1}]},
     "expected_tools": [

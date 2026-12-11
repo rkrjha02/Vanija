@@ -12,6 +12,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 from app.agent.loop import use_checkpointer
+from app.agent.tracing import start_masking_preload
 from app.api.router import router
 from app.config import settings
 from app.data.checkpointer import create_checkpoint_pool, create_checkpointer
@@ -29,6 +30,8 @@ def _build_allowed_origins() -> list[str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Langfuse keys set: load the PII masker's models in a background thread (no waiting).
+    start_masking_preload()
     async with async_session() as session:
         categories = await get_categories(session)
         VALID_CATEGORIES.clear()

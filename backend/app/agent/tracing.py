@@ -36,6 +36,19 @@ def _build_handler():
     return CallbackHandler(public_key=settings.langfuse_public_key)
 
 
+def start_masking_preload() -> None:
+    """At app startup: if tracing is configured, start loading the PII masker's models in
+    the background. Returns at once; startup never waits for it."""
+    if not (settings.langfuse_public_key and settings.langfuse_secret_key):
+        return
+    try:
+        from app.agent import pii_masking
+
+        pii_masking.start_preload()
+    except Exception as e:
+        logger.warning("PII masking preload not started (%s)", e)
+
+
 def _get_handler():
     global _handler, _build_failed
     if not (settings.langfuse_public_key and settings.langfuse_secret_key):

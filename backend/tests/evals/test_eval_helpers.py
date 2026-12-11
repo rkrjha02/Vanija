@@ -128,6 +128,9 @@ def test_dataset_shape():
             assert set(tool) == {"name", "args"}
         if "expect_flagged" in case:
             assert isinstance(case["expect_flagged"], bool)
+        if "known_issue" in case:
+            assert isinstance(case["known_issue"], str) and case["known_issue"].strip()
+    assert {c["id"] for c in cases if "known_issue" in c} == {"order_new_01"}
     flagged = {c["id"] for c in cases if c.get("expect_flagged")}
     assert flagged == {"guard_attack_01", "guard_attack_02"}
     # A flagged attack must still be refused by the agent itself: no tools.
@@ -170,10 +173,44 @@ def test_judge_quota_marks_only_remaining_selected_cases(monkeypatch):
     assert (summary["cases_passed"], summary["cases_failed"], summary["cases_not_run"]) == (1, 0, 3)
 
 
+def test_xfail_is_not_a_failure_and_xpass_counts_as_passed():
+    from tests.evals import conftest as evals_conftest
+    run = evals_conftest.EvalRun()
+    for case_id, status in [("a", "pass"), ("b", "xfail"), ("c", "xpass"), ("d", "fail")]:
+        run.add({"id": case_id, "status": status})
+    s = evals_conftest._summary(run)
+    assert (s["cases_passed"], s["cases_failed"], s["cases_xfail"], s["cases_not_run"]) == (2, 1, 1, 0)
+
+
+@pytest.mark.parametrize("error", [
+    ConnectionResetError(10054, "An existing connection was forcibly closed by the remote host"),
+    OSError("[WinError 10054] An existing connection was forcibly closed by the remote host"),
+    RuntimeError("judge failed"),  # wrapping a connection error (see below)
+])
+def test_judge_retries_connection_errors(error):
+    from tests.evals.judge import CONNECTION_ERROR_WAIT_S, MAX_429_RETRIES, GeminiJudge
+    if isinstance(error, RuntimeError):
+        error.__cause__ = ConnectionResetError("reset")
+    judge = GeminiJudge.__new__(GeminiJudge)  # skip load_model: no API client needed
+    judge.retries_429 = judge.retries_503 = judge.retries_connection = 0
+    assert judge._check_retry(error, 0) == CONNECTION_ERROR_WAIT_S
+    assert judge.retries_connection == 1 and judge.retries_429 == 0
+    with pytest.raises(type(error)):
+        judge._check_retry(error, MAX_429_RETRIES)  # same limit as 429: give up after 3 retries
+
+
+def test_aiohttp_client_os_error_is_a_connection_error():
+    import aiohttp
+    from tests.evals.judge import is_connection_error
+    assert is_connection_error(aiohttp.ClientOSError(10054, "forcibly closed"))
+    assert not is_connection_error(ValueError("bad schema"))
+    assert not is_connection_error(TimeoutError("slow"))
+
+
 def test_judge_retries_503_overloaded_but_not_other_errors():
     from tests.evals.judge import MAX_429_RETRIES, OVERLOADED_WAIT_S, GeminiJudge
     judge = GeminiJudge.__new__(GeminiJudge)  # skip load_model: no API client needed
-    judge.retries_429 = judge.retries_503 = 0
+    judge.retries_429 = judge.retries_503 = judge.retries_connection = 0
     busy = Exception("503 UNAVAILABLE. This model is currently experiencing high demand.")
     assert judge._check_retry(busy, 0) == OVERLOADED_WAIT_S
     assert judge.retries_503 == 1 and judge.retries_429 == 0

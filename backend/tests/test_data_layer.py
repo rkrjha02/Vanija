@@ -2,7 +2,7 @@ import pytest
 
 from app.config import settings
 from app.data.customers import create_customer, get_customer
-from app.data.products import get_categories, get_product_details, search_products
+from app.data.products import get_catalogue_terms, get_categories, get_product_details, search_products
 from app.data.conversations import get_or_create_conversation, update_shown_products
 from app.data.messages import get_history_page, get_recent_messages, get_turn_messages, save_message
 
@@ -28,6 +28,13 @@ class TestProducts:
         assert "phone" in cats
         assert "laptop" in cats
         assert "headphone" in cats
+
+    async def test_get_catalogue_terms(self, seeded_session):
+        terms = await get_catalogue_terms(seeded_session)
+        assert all(isinstance(t, str) for t in terms)
+        assert {"Phone A", "Laptop A", "Samsung", "Xiaomi", "Sony"} <= set(terms)
+        assert "Inactive Phone" in terms  # inactive products count too
+        assert len(terms) == len(set(terms))
 
     async def test_search_by_category(self, seeded_session):
         result = await search_products(

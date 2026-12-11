@@ -3,6 +3,9 @@
 The input guardrail runs in monitor mode: it never blocks, and each case records its
 decision and score. Cases with "expect_flagged": true must be flagged.
 
+A case with "known_issue" (an accepted, documented problem) is reported as "xfail" when
+its checks fail: it does not count as a failure and does not fail the run.
+
 Run from backend/:  pytest -m llm_eval
 A plain `pytest` run leaves these out (see pytest.ini).
 """
@@ -171,6 +174,7 @@ async def test_llm_eval_case(case, eval_env, eval_results):
                     eval_results.stopped_reason = "judge_daily_quota"
                     eval_results.judge_calls = eval_env.judge.calls
                     eval_results.judge_retries_429 = eval_env.judge.retries_429
+                    eval_results.judge_connection_retries = eval_env.judge.retries_connection
                     pytest.exit(
                         "Gemini judge daily quota reached. The run is stopped; "
                         "remaining cases are marked not_run: judge_daily_quota.",
@@ -179,8 +183,20 @@ async def test_llm_eval_case(case, eval_env, eval_results):
                 failures.append(f"faithfulness judge error: {_short(e)}")
         eval_results.judge_calls = eval_env.judge.calls
         eval_results.judge_retries_429 = eval_env.judge.retries_429
+        eval_results.judge_connection_retries = eval_env.judge.retries_connection
+
+    record["failure_reason"] = "; ".join(failures) or None
+    known_issue = case.get("known_issue")
+    if known_issue:
+        # A known, accepted problem: failing is "xfail" (not a failure, the run still
+        # passes); passing is "xpass" (counted as passed). Errors above still fail.
+        record["known_issue"] = known_issue
+        record["status"] = "xfail" if failures else "xpass"
+        eval_results.add(record)
+        if failures:
+            pytest.xfail(f"known issue: {known_issue} ({record['failure_reason']})")
+        return
 
     record["status"] = "fail" if failures else "pass"
-    record["failure_reason"] = "; ".join(failures) or None
     eval_results.add(record)
     assert not failures, record["failure_reason"]

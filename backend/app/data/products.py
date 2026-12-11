@@ -51,6 +51,18 @@ async def get_categories(session: AsyncSession) -> list[str]:
     return [row[0] for row in result.all()]
 
 
+async def get_catalogue_terms(session: AsyncSession) -> list[str]:
+    """Every product name and brand (inactive products too), as plain strings.
+
+    Used only by the Langfuse PII masker, so product words are never masked as names.
+    """
+    result = await session.execute(select(Product.name, Product.brand))
+    terms = set()
+    for name, brand in result.all():
+        terms.update(t for t in (name, brand) if t)
+    return sorted(terms)
+
+
 async def search_products(
     session: AsyncSession,
     query_embedding: list[float],

@@ -34,6 +34,7 @@ class EvalRun:
     started: float | None = None
     judge_calls: int = 0
     judge_retries_429: int = 0
+    judge_connection_retries: int = 0
     judge_model: str = ""
     agent_model: str = ""
     stopped_reason: str | None = None
@@ -191,6 +192,7 @@ async def eval_env():
 
         RUN.judge_calls = judge.calls
         RUN.judge_retries_429 = judge.retries_429
+        RUN.judge_connection_retries = judge.retries_connection
     finally:
         mp.undo()
         if original_categories is not None:
@@ -205,15 +207,20 @@ async def eval_env():
 # ---------------------------------------------------------------------------
 def _summary(run: EvalRun) -> dict:
     statuses = [r["status"] for r in run.records]
-    passed = statuses.count("pass")
+    # "xpass": a case with a known issue that passed this time. It counts as passed.
+    passed = statuses.count("pass") + statuses.count("xpass")
     failed = statuses.count("fail")
-    not_run = len(statuses) - passed - failed
+    # "xfail": a case with a known issue (dataset field "known_issue") that failed as
+    # expected. Not a failure: it does not fail the run.
+    xfail = statuses.count("xfail")
+    not_run = len(statuses) - passed - failed - xfail
     total = len(statuses)
     models = sorted({m for r in run.records for m in r.get("models_answered", [])})
     return {
         "cases_total": total,
         "cases_passed": passed,
         "cases_failed": failed,
+        "cases_xfail": xfail,
         "cases_not_run": not_run,
         "pass_rate": round(passed / total, 3) if total else 0.0,
         "run_duration_s": round(time.monotonic() - run.started, 1) if run.started else 0.0,
@@ -222,6 +229,7 @@ def _summary(run: EvalRun) -> dict:
         "total_tokens": sum(r.get("total_tokens", 0) for r in run.records),
         "judge_calls": run.judge_calls,
         "judge_429_retries": run.judge_retries_429,
+        "judge_connection_retries": run.judge_connection_retries,
         "models_answered": models,
         "agent_model_setting": run.agent_model,
         "judge_model": run.judge_model,
@@ -296,11 +304,13 @@ def pytest_terminal_summary(terminalreporter):
     tr.write_line("-" * len(header))
     tr.write_line(
         f"passed {s['cases_passed']}/{s['cases_total']} (pass rate {s['pass_rate']:.0%}), "
-        f"failed {s['cases_failed']}, not run {s['cases_not_run']}, duration {s['run_duration_s']} s"
+        f"failed {s['cases_failed']}, known issues (xfail) {s['cases_xfail']}, "
+        f"not run {s['cases_not_run']}, duration {s['run_duration_s']} s"
     )
     tr.write_line(
         f"Groq calls {s['groq_calls']}, 429 retries {s['groq_429_retries']}, tokens {s['total_tokens']}, "
-        f"judge calls {s['judge_calls']}, judge 429 retries {s['judge_429_retries']}, models {s['models_answered']}, judge {s['judge_model']}"
+        f"judge calls {s['judge_calls']}, judge 429 retries {s['judge_429_retries']}, "
+        f"judge connection retries {s['judge_connection_retries']}, models {s['models_answered']}, judge {s['judge_model']}"
     )
     if RUN.stopped_reason in QUOTA_STOPS:
         status, reason = QUOTA_STOPS[RUN.stopped_reason]

@@ -39,6 +39,31 @@ def is_overloaded(error: Exception) -> bool:
     return "503" in text or "UNAVAILABLE" in text
 
 
+CONNECTION_ERROR_WAIT_S = 10.0  # a dropped connection gives no retry delay
+CONNECTION_ERROR_NAMES = re.compile(
+    r"ConnectionReset|ConnectionAborted|ServerDisconnected|RemoteProtocolError|ConnectError|ReadError",
+)
+
+
+def is_connection_error(error: BaseException | None) -> bool:
+    """A dropped or refused network connection (e.g. "[WinError 10054] ... forcibly closed").
+
+    Looks through the whole cause chain, because the SDK may wrap the original error.
+    Covers OSError/ConnectionError (aiohttp's ClientOSError is one) and httpx's transport errors.
+    """
+    import httpx
+
+    seen = 0
+    while error is not None and seen < 10:
+        if isinstance(error, (ConnectionError, OSError, httpx.TransportError)) and not isinstance(error, TimeoutError):
+            return True
+        if CONNECTION_ERROR_NAMES.search(type(error).__name__):
+            return True
+        error = error.__cause__ or error.__context__
+        seen += 1
+    return False
+
+
 def judge_wait_seconds(error: Exception) -> float:
     """The delay Gemini gives in its error, else 60 s; plus 1 s."""
     match = RETRY_DELAY.search(str(error))
@@ -51,6 +76,7 @@ class GeminiJudge(DeepEvalBaseLLM):
         self.calls = 0
         self.retries_429 = 0
         self.retries_503 = 0
+        self.retries_connection = 0
         super().__init__(judge_model_name())
 
     def load_model(self):
@@ -76,6 +102,9 @@ class GeminiJudge(DeepEvalBaseLLM):
         """Return how long to wait before retrying, or raise if retrying will not help."""
         if attempt == MAX_429_RETRIES:
             raise error
+        if is_connection_error(error) and not is_rate_limit(error):
+            self.retries_connection += 1
+            return CONNECTION_ERROR_WAIT_S
         if is_overloaded(error) and not is_rate_limit(error):
             self.retries_503 += 1
             return OVERLOADED_WAIT_S
