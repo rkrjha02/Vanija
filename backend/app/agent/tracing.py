@@ -5,6 +5,7 @@ not set, or anything about Langfuse fails, tracing_config() returns {} and the r
 is exactly what it would be without tracing.
 """
 
+import json
 import logging
 
 from app.config import settings
@@ -85,3 +86,67 @@ def tracing_config(customer_id: str, conversation_id: int, guard=None) -> dict:
     except Exception as e:
         logger.warning("Langfuse tracing skipped for this run (%s)", e)
         return {}
+
+
+def record_turn_facts(facts: dict) -> None:
+    """Record what happened during one customer turn: always in the log, and in the
+    Langfuse trace when tracing is on.
+
+    Langfuse 5.3.0 cannot add metadata to a trace that has already started: the
+    trace's metadata is written once, when the LangChain handler creates the root
+    span. Our facts (a blocked tool loop, an error category, the turn's token
+    totals) are only known afterwards. So they are attached as one extra tiny
+    observation inside the SAME trace, created from the trace id, and wrapped in
+    propagate_attributes so the keys land as trace metadata as well as
+    observation metadata. The way the root span is created is not touched.
+
+    Everything in facts is masked here first. Langfuse's own mask hook covers the
+    observation's metadata but NOT trace attributes written through
+    propagate_attributes, so without this a raw value would reach the trace.
+
+    Limitation: the Langfuse handler is shared by the whole app and only remembers
+    the trace it started last, so if two customers' turns overlap inside one
+    process, this observation can be attached to the other turn's trace. The facts
+    are numbers, a tool name and a masked error string, never customer text.
+
+    Tracing must never change what the agent does, so every failure here is
+    swallowed.
+    """
+    if not facts:
+        return
+
+    facts = _masked_facts(facts)
+    logger.info("turn facts: %s", json.dumps(facts, default=str, ensure_ascii=False))
+
+    try:
+        handler = _get_handler()
+        if handler is None:
+            return
+        trace_id = getattr(handler, "last_trace_id", None)
+        if not trace_id:
+            return
+
+        from langfuse import get_client, propagate_attributes
+
+        client = get_client(public_key=settings.langfuse_public_key)
+        with propagate_attributes(metadata=facts):
+            client.start_observation(
+                trace_context={"trace_id": trace_id},
+                name="turn-facts",
+                metadata=facts,
+            ).end()
+    except Exception as e:
+        logger.warning("Turn facts not sent to Langfuse (%s)", e)
+
+
+def _masked_facts(facts: dict) -> dict:
+    """The facts with personal data masked, so neither the log nor the trace can
+    carry a phone number or an email that slipped into an error message."""
+    try:
+        from app.agent import pii_masking
+
+        masked = pii_masking.mask_for_langfuse(data=facts)
+        return masked if isinstance(masked, dict) else facts
+    except Exception as e:
+        logger.warning("Turn facts could not be masked (%s)", e)
+        return {"masking": "failed"}

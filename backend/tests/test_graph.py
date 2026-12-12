@@ -17,11 +17,15 @@ import app.agent.loop as loop_mod
 from app.agent.graph import (
     AWAIT_BUTTON,
     FIXED_ERROR_MSG,
+    FIXED_LLM_ERROR_MSG,
     FIXED_RATE_LIMIT_MSG,
     FIXED_ROUND_LIMIT_MSG,
     FIXED_TIMEOUT_MSG,
+    REPEATED_CALL_MSG,
 )
+from app.agent.errors import TOOL_HINTS
 from app.agent.loop import resume_after_button, run_agent_loop
+from app.config import settings
 from app.providers.langchain_llm import LLMRateLimitError, LLMResponseError, LLMTimeoutError
 from app.tools.registry import ALL_HANDLERS
 
@@ -94,6 +98,32 @@ def session():
     return FakeSession()
 
 
+@pytest.fixture
+def facts(monkeypatch):
+    """Collects what the loop reports about each finished turn (no Langfuse).
+
+    One dict per turn, empty when the turn had nothing worth reporting.
+    """
+    recorded = []
+    monkeypatch.setattr(loop_mod, "record_turn_facts", recorded.append)
+    return recorded
+
+
+@pytest.fixture
+def no_repeat_guard(monkeypatch):
+    """Turns the repeated-call guard (5C-1) off.
+
+    The round-limit tests below deliberately script the SAME tool call every round.
+    They are about the round limit, so the guard is raised out of the way; the guard
+    has its own tests.
+    """
+    monkeypatch.setattr(settings, "max_identical_tool_calls", 99)
+
+
+def tool_results(data):
+    return [json.loads(m["content"]) for m in data.messages if m["role"] == "tool"]
+
+
 def script_llm(monkeypatch, *responses):
     """The fake LLM answers with these responses in order and records what it was sent."""
     sent = []
@@ -119,6 +149,11 @@ def use_tools(*calls):
         "tool_calls": [{"id": f"call-{uuid.uuid4().hex[:8]}", "name": name, "arguments": args}
                        for name, args in calls],
     }
+
+
+def with_usage(response, input_tokens, output_tokens):
+    """The same fake response, with the usage numbers a real provider returns."""
+    return {**response, "prompt_tokens": input_tokens, "completion_tokens": output_tokens}
 
 
 def fake_tool(monkeypatch, name, result_or_fn):
@@ -226,16 +261,24 @@ async def test_validation_error_stops_the_remaining_tools(monkeypatch, data, ses
     assert cart_calls == []
 
 
-async def test_tool_crash_gives_generic_error_and_rolls_back(monkeypatch, data, session):
+async def test_tool_crash_tells_the_llm_the_kind_of_failure_and_rolls_back(monkeypatch, data, session, facts):
     fake_tool(monkeypatch, "view_cart", RuntimeError("db down"))
     script_llm(monkeypatch, use_tools(("view_cart", {})), reply("Sorry."))
 
     result = await run_agent_loop(session, CUSTOMER, "my cart")
 
     tool_row = next(m for m in data.messages if m["role"] == "tool")
-    assert json.loads(tool_row["content"]) == {"status": "error", "message": "Something went wrong. Please try again."}
+    assert json.loads(tool_row["content"]) == {
+        "status": "error",
+        "category": "tool_error",
+        "message": TOOL_HINTS["tool_error"],
+    }
     assert session.rollbacks == 1
     assert result["cards"] == []
+    # The exception never reaches the LLM or the customer, only the trace.
+    assert "db down" not in tool_row["content"]
+    assert facts[-1]["error_category"] == "tool_error"
+    assert facts[-1]["error_detail"] == "RuntimeError: db down"
 
 
 async def test_private_fields_never_reach_the_llm(monkeypatch, data, session):
@@ -252,7 +295,7 @@ async def test_private_fields_never_reach_the_llm(monkeypatch, data, session):
 # ── Round limit ──
 
 
-async def test_round_limit_sends_fixed_message_and_keeps_cards(monkeypatch, data, session):
+async def test_round_limit_sends_fixed_message_and_keeps_cards(monkeypatch, data, session, no_repeat_guard):
     cart_calls = fake_tool(monkeypatch, "view_cart", cart_result())
     sent = script_llm(monkeypatch, *[use_tools(("view_cart", {})) for _ in range(6)])
 
@@ -266,7 +309,7 @@ async def test_round_limit_sends_fixed_message_and_keeps_cards(monkeypatch, data
     assert data.messages[-1]["cards"] == result["cards"]
 
 
-async def test_reply_in_the_fifth_round_is_allowed(monkeypatch, data, session):
+async def test_reply_in_the_fifth_round_is_allowed(monkeypatch, data, session, no_repeat_guard):
     fake_tool(monkeypatch, "view_cart", cart_result())
     script_llm(monkeypatch, *[use_tools(("view_cart", {})) for _ in range(4)], reply("Done."))
 
@@ -275,7 +318,7 @@ async def test_reply_in_the_fifth_round_is_allowed(monkeypatch, data, session):
     assert result["reply_text"] == "Done."
 
 
-async def test_next_turn_works_after_round_limit(monkeypatch, data, session):
+async def test_next_turn_works_after_round_limit(monkeypatch, data, session, no_repeat_guard):
     fake_tool(monkeypatch, "view_cart", cart_result())
     script_llm(monkeypatch, *[use_tools(("view_cart", {})) for _ in range(5)], reply("Fresh turn."))
 
@@ -285,16 +328,136 @@ async def test_next_turn_works_after_round_limit(monkeypatch, data, session):
     assert result == {"reply_text": "Fresh turn.", "cards": []}
 
 
+# ── Repeated tool calls (5C-1) ──
+
+
+async def test_third_identical_tool_call_is_refused(monkeypatch, data, session, facts):
+    cart_calls = fake_tool(monkeypatch, "view_cart", cart_result())
+    sent = script_llm(
+        monkeypatch,
+        use_tools(("view_cart", {})),
+        use_tools(("view_cart", {})),
+        use_tools(("view_cart", {})),
+        reply("Your cart has one phone."),
+    )
+
+    result = await run_agent_loop(session, CUSTOMER, "what is in my cart?")
+
+    # The first two ran; the third never reached the handler.
+    assert len(cart_calls) == 2
+    assert tool_results(data)[-1] == {
+        "status": "repeated_call",
+        "message": REPEATED_CALL_MSG.format(tool_name="view_cart"),
+    }
+    # The LLM was told, got another round, and answered the customer.
+    assert "You already called view_cart" in sent[3][-1]["content"]
+    assert result["reply_text"] == "Your cart has one phone."
+    assert facts[-1]["loop_detected"] == "view_cart"
+
+
+async def test_two_identical_tool_calls_still_both_run(monkeypatch, data, session, facts):
+    cart_calls = fake_tool(monkeypatch, "view_cart", cart_result())
+    script_llm(
+        monkeypatch,
+        use_tools(("view_cart", {})),
+        use_tools(("view_cart", {})),
+        reply("Still one phone."),
+    )
+
+    result = await run_agent_loop(session, CUSTOMER, "check again")
+
+    assert len(cart_calls) == 2
+    assert [r["status"] for r in tool_results(data)] == ["success", "success"]
+    assert result["reply_text"] == "Still one phone."
+    assert "loop_detected" not in facts[-1]
+
+
+async def test_same_tool_with_different_arguments_is_allowed(monkeypatch, data, session, facts):
+    search_result = {"status": "success", "total_count": 1, "products": [
+        {"position": 1, "id": "PHN001", "name": "Phone A", "price": 9999.0},
+    ]}
+    search_calls = fake_tool(monkeypatch, "search_products", search_result)
+    script_llm(
+        monkeypatch,
+        use_tools(("search_products", {"query": "phones", "max_price": 15000})),
+        use_tools(("search_products", {"query": "phones", "max_price": 20000})),
+        use_tools(("search_products", {"query": "laptops"})),
+        reply("Here is what I found."),
+    )
+
+    result = await run_agent_loop(session, CUSTOMER, "show me things")
+
+    assert len(search_calls) == 3  # no false positive
+    assert all(r["status"] == "success" for r in tool_results(data))
+    assert result["reply_text"] == "Here is what I found."
+    assert "loop_detected" not in facts[-1]
+
+
+async def test_different_tools_in_a_row_are_allowed(monkeypatch, data, session, facts):
+    cart_calls = fake_tool(monkeypatch, "view_cart", cart_result())
+    address_calls = fake_tool(monkeypatch, "view_saved_addresses", {"status": "empty", "addresses": []})
+    script_llm(
+        monkeypatch,
+        use_tools(("view_cart", {})),
+        use_tools(("view_saved_addresses", {})),
+        use_tools(("view_cart", {})),
+        reply("Tell me your address."),
+    )
+
+    result = await run_agent_loop(session, CUSTOMER, "order this")
+
+    assert len(cart_calls) == 2 and len(address_calls) == 1
+    assert all(r["status"] in ("success", "empty") for r in tool_results(data))
+    assert result["reply_text"] == "Tell me your address."
+    assert "loop_detected" not in facts[-1]
+
+
+async def test_identical_calls_in_one_request_are_refused_after_the_limit(monkeypatch, data, session, facts):
+    cart_calls = fake_tool(monkeypatch, "view_cart", cart_result())
+    script_llm(
+        monkeypatch,
+        use_tools(("view_cart", {}), ("view_cart", {}), ("view_cart", {})),
+        reply("One phone."),
+    )
+
+    await run_agent_loop(session, CUSTOMER, "cart cart cart")
+
+    assert len(cart_calls) == 2
+    assert tool_results(data)[-1]["status"] == "repeated_call"
+    assert facts[-1]["loop_detected"] == "view_cart"
+
+
+async def test_a_new_turn_starts_the_repeat_count_again(monkeypatch, data, session, facts):
+    cart_calls = fake_tool(monkeypatch, "view_cart", cart_result())
+    script_llm(
+        monkeypatch,
+        use_tools(("view_cart", {})),
+        use_tools(("view_cart", {})),
+        reply("Two looks."),
+        use_tools(("view_cart", {})),
+        reply("One more look."),
+    )
+
+    await run_agent_loop(session, CUSTOMER, "check my cart")
+    result = await run_agent_loop(session, CUSTOMER, "check it again")
+
+    assert len(cart_calls) == 3  # the new turn is not blocked by the old one
+    assert result["reply_text"] == "One more look."
+    assert all("loop_detected" not in f for f in facts)
+
+
 # ── LLM failures ──
 
 
-@pytest.mark.parametrize("error, message", [
-    (LLMTimeoutError("slow"), FIXED_TIMEOUT_MSG),
-    (LLMRateLimitError("429"), FIXED_RATE_LIMIT_MSG),
-    (LLMResponseError("bad"), FIXED_ERROR_MSG),
-    (ValueError("anything else"), FIXED_ERROR_MSG),
+@pytest.mark.parametrize("error, message, category", [
+    (LLMTimeoutError("slow"), FIXED_TIMEOUT_MSG, "timeout"),
+    (LLMRateLimitError("429"), FIXED_RATE_LIMIT_MSG, "rate_limit"),
+    (LLMResponseError("bad"), FIXED_LLM_ERROR_MSG, "llm_error"),
+    (ValueError("anything else"), FIXED_ERROR_MSG, "unknown"),
 ])
-async def test_llm_failure_sends_fixed_message(monkeypatch, data, session, error, message):
+async def test_llm_failure_sends_the_message_for_its_category(
+    monkeypatch, data, session, facts, error, message, category
+):
     fake_tool(monkeypatch, "view_cart", cart_result())
     script_llm(monkeypatch, use_tools(("view_cart", {})), error)
 
@@ -303,6 +466,139 @@ async def test_llm_failure_sends_fixed_message(monkeypatch, data, session, error
     assert result["reply_text"] == message
     assert [c["type"] for c in result["cards"]] == ["cart"]
     assert data.messages[-1]["content"] == message
+    assert facts[-1]["error_category"] == category
+    assert facts[-1]["error_detail"].startswith(type(error).__name__)
+
+
+async def test_each_failure_kind_reads_differently(monkeypatch, data, session):
+    assert len({FIXED_TIMEOUT_MSG, FIXED_RATE_LIMIT_MSG, FIXED_LLM_ERROR_MSG, FIXED_ERROR_MSG}) == 4
+
+
+async def test_an_unexpected_crash_still_answers_and_is_saved(monkeypatch, data, session, facts):
+    """Design Rule 4: every turn ends with a reply, even one the graph never handled."""
+    async def explode(*args, **kwargs):
+        raise RuntimeError("checkpointer is gone")
+
+    monkeypatch.setattr(loop_mod._get_graph(), "ainvoke", explode)
+
+    result = await run_agent_loop(session, CUSTOMER, "hello")
+
+    assert result == {"reply_text": FIXED_ERROR_MSG, "cards": []}
+    assert session.rollbacks == 1
+    assert [(m["role"], m["content"]) for m in data.messages] == [
+        ("user", "hello"), ("assistant", FIXED_ERROR_MSG),
+    ]
+    assert facts[-1] == {
+        "error_category": "unknown",
+        "error_detail": "RuntimeError: checkpointer is gone",
+    }
+
+
+async def test_a_crash_that_is_a_timeout_says_so(monkeypatch, data, session, facts):
+    async def time_out(*args, **kwargs):
+        raise TimeoutError()
+
+    monkeypatch.setattr(loop_mod._get_graph(), "ainvoke", time_out)
+
+    result = await run_agent_loop(session, CUSTOMER, "hello")
+
+    assert result["reply_text"] == FIXED_TIMEOUT_MSG
+    assert facts[-1]["error_category"] == "timeout"
+
+
+# ── Per-turn token tracking (5C-3) ──
+
+
+async def test_tokens_are_added_up_across_the_whole_turn(monkeypatch, data, session, facts):
+    fake_tool(monkeypatch, "view_cart", cart_result())
+    script_llm(
+        monkeypatch,
+        with_usage(use_tools(("view_cart", {})), 1200, 40),
+        with_usage(reply("One phone, 9,999 rupees."), 1500, 60),
+    )
+
+    result = await run_agent_loop(session, CUSTOMER, "what is in my cart?")
+
+    assert result["reply_text"] == "One phone, 9,999 rupees."
+    assert facts[-1]["turn_llm_calls"] == 2
+    assert facts[-1]["turn_input_tokens"] == 2700
+    assert facts[-1]["turn_output_tokens"] == 100
+    assert facts[-1]["turn_total_tokens"] == 2800
+    assert all(facts[-1][key] > 0 for key in
+               ("turn_llm_calls", "turn_input_tokens", "turn_output_tokens", "turn_total_tokens"))
+
+
+async def test_a_turn_without_usage_data_still_works(monkeypatch, data, session, facts):
+    """Some models report no usage. The turn must not error, and no token keys appear."""
+    script_llm(monkeypatch, reply("Hello!"))
+
+    result = await run_agent_loop(session, CUSTOMER, "Hi")
+
+    assert result == {"reply_text": "Hello!", "cards": []}
+    assert facts[-1] == {"turn_llm_calls": 1}
+
+
+async def test_unusable_usage_values_are_ignored(monkeypatch, data, session, facts):
+    script_llm(monkeypatch, with_usage(reply("Hello!"), None, "not a number"))
+
+    result = await run_agent_loop(session, CUSTOMER, "Hi")
+
+    assert result["reply_text"] == "Hello!"
+    assert facts[-1] == {"turn_llm_calls": 1}
+
+
+async def test_only_one_side_of_the_usage_is_reported(monkeypatch, data, session, facts):
+    script_llm(monkeypatch, with_usage(reply("Hello!"), 900, 0))
+
+    await run_agent_loop(session, CUSTOMER, "Hi")
+
+    assert facts[-1]["turn_input_tokens"] == 900
+    assert facts[-1]["turn_output_tokens"] == 0
+    assert facts[-1]["turn_total_tokens"] == 900
+
+
+async def test_a_failed_call_is_counted_but_adds_no_tokens(monkeypatch, data, session, facts):
+    fake_tool(monkeypatch, "view_cart", cart_result())
+    script_llm(
+        monkeypatch,
+        with_usage(use_tools(("view_cart", {})), 1000, 30),
+        LLMTimeoutError("slow"),
+    )
+
+    result = await run_agent_loop(session, CUSTOMER, "my cart")
+
+    assert result["reply_text"] == FIXED_TIMEOUT_MSG
+    assert facts[-1]["turn_llm_calls"] == 2  # the failed call counts as an invocation
+    assert facts[-1]["turn_total_tokens"] == 1030
+    assert facts[-1]["error_category"] == "timeout"
+
+
+async def test_tokens_are_reported_when_the_round_limit_is_hit(
+    monkeypatch, data, session, facts, no_repeat_guard
+):
+    fake_tool(monkeypatch, "view_cart", cart_result())
+    script_llm(monkeypatch, *[with_usage(use_tools(("view_cart", {})), 1000, 20) for _ in range(6)])
+
+    result = await run_agent_loop(session, CUSTOMER, "loop forever")
+
+    assert result["reply_text"] == FIXED_ROUND_LIMIT_MSG
+    assert facts[-1]["round_limit_reached"] is True
+    assert facts[-1]["turn_llm_calls"] == 5
+    assert facts[-1]["turn_total_tokens"] == 5100
+
+
+async def test_each_turn_counts_its_own_tokens(monkeypatch, data, session, facts):
+    script_llm(
+        monkeypatch,
+        with_usage(reply("First."), 100, 10),
+        with_usage(reply("Second."), 200, 20),
+    )
+
+    await run_agent_loop(session, CUSTOMER, "one")
+    await run_agent_loop(session, CUSTOMER, "two")
+
+    assert facts[0]["turn_total_tokens"] == 110
+    assert facts[1]["turn_total_tokens"] == 220  # not 330: the count starts again
 
 
 # ── Confirm buttons ──

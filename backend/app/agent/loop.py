@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from langchain_core.messages import HumanMessage, RemoveMessage
@@ -9,11 +10,14 @@ from langgraph.types import Command
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import guardrail, pii_masking
+from app.agent.errors import classify_error, masked_detail, message_for
 from app.agent.graph import AWAIT_BUTTON, FIXED_ROUND_LIMIT_MSG, build_graph, press_button
-from app.agent.tracing import tracing_config
+from app.agent.tracing import record_turn_facts, tracing_config
 from app.config import settings
 from app.data.conversations import get_or_create_conversation
 from app.data.messages import get_recent_messages, save_message
+
+logger = logging.getLogger(__name__)
 
 _graph = None
 
@@ -85,6 +89,13 @@ async def run_agent_loop(
         "shown_products": conversation["shown_products"],
         "last_search_context": conversation["last_search_context"],
         "cards": [],
+        "tool_signatures": [],
+        "loop_detected": None,
+        "error_category": None,
+        "error_detail": None,
+        "turn_input_tokens": 0,
+        "turn_output_tokens": 0,
+        "turn_llm_calls": 0,
         "awaiting": None,
         "final_reply": None,
         "button_result": None,
@@ -93,11 +104,52 @@ async def run_agent_loop(
     try:
         final = await graph.ainvoke(turn_start, config)
     except GraphRecursionError:
-        cards = (await graph.aget_state(config)).values["cards"]
+        values = (await graph.aget_state(config)).values
+        cards = values["cards"]
         await save_message(session, conv_id, turn_id, "assistant", content=FIXED_ROUND_LIMIT_MSG, cards=cards)
+        record_turn_facts(turn_facts(values, round_limit_reached=True))
         return {"reply_text": FIXED_ROUND_LIMIT_MSG, "cards": cards}
+    except Exception as e:
+        # Anything the graph did not handle itself. The customer still gets an
+        # answer that says what to do next, and it is saved like any reply.
+        category = classify_error(e)
+        detail = masked_detail(e)
+        logger.error("Turn failed (%s): %s", category, detail)
+        message = message_for(category)
+        await session.rollback()
+        await save_message(session, conv_id, turn_id, "assistant", content=message)
+        record_turn_facts({"error_category": category, "error_detail": detail})
+        return {"reply_text": message, "cards": []}
 
+    record_turn_facts(turn_facts(final))
     return {"reply_text": final["final_reply"], "cards": final["cards"]}
+
+
+def turn_facts(values: dict, round_limit_reached: bool = False) -> dict:
+    """What is worth knowing about the finished turn, for the log and for Langfuse."""
+    facts: dict = {}
+    if values.get("loop_detected"):
+        facts["loop_detected"] = values["loop_detected"]
+    if values.get("error_category"):
+        facts["error_category"] = values["error_category"]
+    if values.get("error_detail"):
+        facts["error_detail"] = values["error_detail"]
+    if round_limit_reached:
+        facts["round_limit_reached"] = True
+
+    # Token use of the whole turn, for spotting expensive turns in Langfuse later.
+    # Observability only: nothing is cut off, and a model that reports no usage
+    # simply leaves the token keys out.
+    calls = values.get("turn_llm_calls") or 0
+    if calls:
+        facts["turn_llm_calls"] = calls
+        input_tokens = values.get("turn_input_tokens") or 0
+        output_tokens = values.get("turn_output_tokens") or 0
+        if input_tokens or output_tokens:
+            facts["turn_input_tokens"] = input_tokens
+            facts["turn_output_tokens"] = output_tokens
+            facts["turn_total_tokens"] = input_tokens + output_tokens
+    return facts
 
 
 async def resume_after_button(session: AsyncSession, customer_id: str, tap: dict) -> dict:

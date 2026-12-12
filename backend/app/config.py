@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     # Agent loop
     max_rounds: int = 5
     lock_wait_seconds: int = 90
+    # How many times in a row the same tool may run with the same arguments in one
+    # turn. The next identical call is refused and the LLM is told to change course.
+    max_identical_tool_calls: int = 2
 
     # Memory
     recent_messages_count: int = 10

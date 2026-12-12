@@ -1,8 +1,11 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.errors import classify_error, masked_detail, message_for
 from app.agent.loop import run_agent_loop
 from app.auth.dependencies import get_current_customer
 from app.config import settings
@@ -14,6 +17,8 @@ from app.data.rate_limits import (
     check_and_increment_customer_rate,
     check_and_increment_global_daily,
 )
+
+logger = logging.getLogger(__name__)
 
 LOCK_BUSY_REPLY = "I'm still working on your previous message. Please send your message again in a moment."
 
@@ -74,5 +79,12 @@ async def send_message(
             result = await run_agent_loop(session, customer_id, req.message.strip())
     except LockTimeoutError:
         return {"reply_text": LOCK_BUSY_REPLY, "cards": []}
+    except Exception as e:
+        # Last resort: a failure outside the agent loop (the lock, the guardrail,
+        # the database). run_agent_loop answers and saves its own failures, so
+        # nothing is saved here: the session may be unusable.
+        category = classify_error(e)
+        logger.error("Chat request failed (%s): %s", category, masked_detail(e))
+        return {"reply_text": message_for(category), "cards": []}
 
     return result

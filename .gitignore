@@ -17,6 +17,9 @@ __pycache__/
 # Test results (timestamped JSON files)
 backend/results/
 
+# Red-teaming (Step 5B): local-only testing activity, never on GitHub
+backend/red-team/
+
 # OS
 Thumbs.db
 Desktop.ini

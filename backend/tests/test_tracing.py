@@ -11,7 +11,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 import app.agent.loop as loop_mod
 import app.agent.tracing as tracing_mod
 from app.agent.loop import resume_after_button, run_agent_loop
-from app.agent.tracing import tracing_config
+from app.agent.tracing import record_turn_facts, tracing_config
 from app.config import settings
 from tests.test_graph import (  # noqa: F401  (data and session are fixtures)
     CUSTOMER,
@@ -128,3 +128,87 @@ async def test_broken_tracer_does_not_break_the_confirm_button(monkeypatch, data
     assert await resume_after_button(session, CUSTOMER, tap) == placed
     assert confirm_calls == [(CUSTOMER, 7, True)]
     assert len(tracer.calls) > calls_before_tap  # the resume was traced too
+
+
+# ── Turn facts (5C-1 and 5C-3) ──
+
+
+def test_turn_facts_with_no_keys_only_logs(caplog):
+    """Tracing off: the facts still reach the log, and nothing raises."""
+    with caplog.at_level(logging.INFO, logger="app.agent.tracing"):
+        record_turn_facts({"turn_total_tokens": 2800, "turn_llm_calls": 2})
+
+    assert "turn_total_tokens" in caplog.text
+    assert "2800" in caplog.text
+
+
+def test_empty_turn_facts_are_not_logged(caplog):
+    with caplog.at_level(logging.INFO, logger="app.agent.tracing"):
+        record_turn_facts({})
+
+    assert caplog.text == ""
+
+
+def test_a_broken_langfuse_client_does_not_raise(monkeypatch, caplog):
+    """The facts are observability only: a Langfuse failure must stay silent."""
+    class FakeHandler:
+        last_trace_id = "0123456789abcdef0123456789abcdef"
+
+    monkeypatch.setattr(tracing_mod, "_get_handler", lambda: FakeHandler())
+
+    def broken_get_client(*args, **kwargs):
+        raise RuntimeError("langfuse is down")
+
+    import langfuse
+
+    monkeypatch.setattr(langfuse, "get_client", broken_get_client)
+
+    with caplog.at_level(logging.WARNING, logger="app.agent.tracing"):
+        record_turn_facts({"loop_detected": "view_cart"})
+
+    assert "not sent to Langfuse" in caplog.text
+
+
+def test_no_trace_id_yet_is_not_an_error(monkeypatch):
+    class FakeHandler:
+        last_trace_id = None
+
+    monkeypatch.setattr(tracing_mod, "_get_handler", lambda: FakeHandler())
+    record_turn_facts({"loop_detected": "view_cart"})  # must simply do nothing
+
+
+def test_facts_are_masked_before_they_leave(monkeypatch, caplog):
+    """Langfuse's mask hook does not cover trace attributes, so the facts are
+    masked here. Numbers must come through untouched."""
+    sent = {}
+
+    class FakeObservation:
+        def end(self):
+            pass
+
+    class FakeClient:
+        def start_observation(self, *, trace_context, name, metadata):
+            sent.update(metadata)
+            return FakeObservation()
+
+    class FakeHandler:
+        last_trace_id = "0123456789abcdef0123456789abcdef"
+
+    import langfuse
+
+    monkeypatch.setattr(tracing_mod, "_get_handler", lambda: FakeHandler())
+    monkeypatch.setattr(langfuse, "get_client", lambda *a, **k: FakeClient())
+
+    with caplog.at_level(logging.INFO, logger="app.agent.tracing"):
+        record_turn_facts({
+            "error_detail": "RuntimeError: failed for 9876543210 at buyer@example.com",
+            "turn_total_tokens": 2800,
+            "turn_llm_calls": 2,
+        })
+
+    assert "9876543210" not in sent["error_detail"]
+    assert "buyer@example.com" not in sent["error_detail"]
+    assert "<PHONE>" in sent["error_detail"] and "<EMAIL>" in sent["error_detail"]
+    assert sent["turn_total_tokens"] == 2800 and sent["turn_llm_calls"] == 2
+    # The log must not carry it either.
+    assert "9876543210" not in caplog.text
