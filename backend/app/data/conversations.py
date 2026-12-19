@@ -1,4 +1,4 @@
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.data.models import Conversation
@@ -46,3 +46,44 @@ async def update_last_search_context(
         .values(last_search_context=search_context)
     )
     await session.commit()
+
+
+async def get_summary_state(
+    session: AsyncSession, conversation_id: int
+) -> tuple[str | None, int | None]:
+    """Current summary text and summary_upto_message_id for this conversation."""
+    result = await session.execute(
+        select(Conversation.summary, Conversation.summary_upto_message_id)
+        .where(Conversation.id == conversation_id)
+    )
+    row = result.one_or_none()
+    if row is None:
+        return None, None
+    return row[0], row[1]
+
+
+async def update_summary_if_unchanged(
+    session: AsyncSession,
+    conversation_id: int,
+    seen_upto: int | None,
+    new_summary: str,
+    new_upto: int,
+) -> bool:
+    """Optimistic update: only write if summary_upto_message_id is still `seen_upto`.
+
+    Returns True when the row was updated. False means another run already advanced the
+    summary, and the caller should NOT save the profile (to keep summary and profile
+    consistent with each other).
+    """
+    # COALESCE so NULL compares equal to -1 (the "never summarised" sentinel).
+    seen_match = -1 if seen_upto is None else seen_upto
+    result = await session.execute(
+        update(Conversation)
+        .where(
+            Conversation.id == conversation_id,
+            func.coalesce(Conversation.summary_upto_message_id, -1) == seen_match,
+        )
+        .values(summary=new_summary, summary_upto_message_id=new_upto)
+    )
+    await session.commit()
+    return result.rowcount == 1

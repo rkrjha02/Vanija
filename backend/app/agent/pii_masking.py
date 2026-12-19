@@ -51,7 +51,12 @@ REDACT_KEYS = frozenset({
 #   become {"type": "human" | "ai", ...};
 # - these graph-state values.
 FREE_TEXT_ROLES = frozenset({"user", "assistant", "human", "ai"})
-FREE_TEXT_KEYS = frozenset({"user_text", "final_reply"})
+# memory_profile_block and memory_summary_block are the Step 6 memory blocks.
+# They are summarised from past customer messages, so a stray name or place could sneak
+# in; include them in layer 3 so Presidio masks PERSON / LOCATION entities in traces.
+FREE_TEXT_KEYS = frozenset({
+    "user_text", "final_reply", "memory_profile_block", "memory_summary_block",
+})
 
 # Optional +91 / 91 / 0, then 10 digits starting 6-9, with an optional space or hyphen
 # between digits. Not part of a longer word or number, so IDs like PHN001 and

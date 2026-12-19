@@ -26,13 +26,56 @@ def build_messages(
     state_block_text: str,
     recent_messages: list[dict],
     current_turn_messages: list[dict],
+    profile_block: str = "",
+    summary_block: str = "",
 ) -> list[dict]:
     system_content = SYSTEM_PROMPT
     if state_block_text:
         system_content += f"\n\nShown products:\n{state_block_text}"
+    if profile_block:
+        system_content += f"\n\n{profile_block}"
+    if summary_block:
+        system_content += f"\n\n{summary_block}"
 
     messages = [{"role": "system", "content": system_content}]
     messages.extend(recent_messages)
     messages.extend(current_turn_messages)
 
     return messages
+
+
+PROFILE_FIELD_LABELS = {
+    "preferred_brands": "preferred brands",
+    "avoided_brands": "brands to avoid",
+    "preferred_categories": "preferred categories",
+    "usual_budget_max": "usual budget (max ₹)",
+    "buys_for": "shops for",
+    "reply_style": "reply style preference",
+}
+
+
+def format_profile_block(fields: dict, updated_at: dict[str, str]) -> str:
+    """Render the profile for the system prompt. Returns "" when nothing is set."""
+    lines = []
+    for key, label in PROFILE_FIELD_LABELS.items():
+        value = fields.get(key)
+        if value in (None, "", [], {}):
+            continue
+        rendered = ", ".join(value) if isinstance(value, list) else str(value)
+        date = updated_at.get(key)
+        suffix = f" (noted {date})" if date else ""
+        lines.append(f"- {label}: {rendered}{suffix}")
+    if not lines:
+        return ""
+    header = (
+        "Customer profile from earlier chats "
+        "(may be outdated; the customer's current messages always win):"
+    )
+    return header + "\n" + "\n".join(lines)
+
+
+def format_summary_block(summary: str) -> str:
+    """Render the rolling summary for the system prompt. Returns "" when empty."""
+    if not summary:
+        return ""
+    return f"Summary of earlier conversation: {summary}"

@@ -63,6 +63,20 @@ async def get_catalogue_terms(session: AsyncSession) -> list[str]:
     return sorted(terms)
 
 
+async def get_active_brands(session: AsyncSession) -> list[str]:
+    """Distinct brands of active products, in catalogue spelling.
+
+    Used by the memory layer to drop brands the model hallucinated: only brands that
+    match an active product survive, and are normalised to the catalogue's spelling.
+    """
+    result = await session.execute(
+        select(Product.brand)
+        .where(Product.is_active.is_(True), Product.brand.isnot(None))
+        .distinct()
+    )
+    return sorted({row[0] for row in result.all() if row[0]})
+
+
 async def search_products(
     session: AsyncSession,
     query_embedding: list[float],

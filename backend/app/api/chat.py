@@ -1,14 +1,16 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.errors import classify_error, masked_detail, message_for
 from app.agent.loop import run_agent_loop
+from app.agent.memory import maybe_run_memory_update
 from app.auth.dependencies import get_current_customer
 from app.config import settings
+from app.data.conversations import get_or_create_conversation
 from app.data.customers import get_customer
 from app.data.database import get_db
 from app.data.locking import LockTimeoutError, customer_lock
@@ -32,6 +34,8 @@ class ChatRequest(BaseModel):
 @router.post("/chat")
 async def send_message(
     req: ChatRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
     current: dict = Depends(get_current_customer),
     session: AsyncSession = Depends(get_db),
 ):
@@ -74,9 +78,19 @@ async def send_message(
             },
         )
 
+    store = getattr(request.app.state, "store", None) if settings.memory_enabled else None
+
     try:
         async with customer_lock(customer_id):
-            result = await run_agent_loop(session, customer_id, req.message.strip())
+            result = await run_agent_loop(session, customer_id, req.message.strip(), store=store)
+            # Schedule the memory update AFTER the reply has been saved and before
+            # the session closes, so the conversation id is known. The task opens
+            # its own DB session; it never touches this one.
+            if store is not None:
+                conv = await get_or_create_conversation(session, customer_id)
+                background_tasks.add_task(
+                    maybe_run_memory_update, customer_id, conv["id"], store,
+                )
     except LockTimeoutError:
         return {"reply_text": LOCK_BUSY_REPLY, "cards": []}
     except Exception as e:

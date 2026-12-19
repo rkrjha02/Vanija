@@ -75,6 +75,21 @@ class Settings(BaseSettings):
     recent_messages_count: int = 10
     max_shown_products: int = 10
 
+    # Long-term memory (Step 6): rolling summary + customer profile.
+    # When False, the LLM context is byte-for-byte what it is without this feature
+    # (10 recent messages, no summary, no profile) and no background job runs.
+    memory_enabled: bool = True
+    memory_model: str = "gemini-3.5-flash-lite"
+    # How many recent user+assistant messages to keep verbatim in the prompt
+    # (used only when memory_enabled is True; otherwise recent_messages_count applies).
+    recent_message_window: int = 6
+    # The background memory job runs only when the unsummarised batch has at least this many messages.
+    summary_trigger_messages: int = 6
+    # At most this many messages per background run (oldest first).
+    summary_batch_max_messages: int = 30
+    # Rolling summary max length (characters).
+    summary_max_chars: int = 800
+
     # Chat history shown on screen (one page = this many messages; older pages load on scroll)
     history_page_size: int = 50
 

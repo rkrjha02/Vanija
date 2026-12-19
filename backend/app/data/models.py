@@ -103,6 +103,8 @@ class Conversation(Base):
     )
     shown_products: Mapped[list | None] = mapped_column(JSONB, default=list)
     last_search_context: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary_upto_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

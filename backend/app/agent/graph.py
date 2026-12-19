@@ -52,6 +52,9 @@ class AgentState(MessagesState):
     recent: list[dict]
     shown_products: list
     last_search_context: dict | None
+    # Long-term memory blocks for the prompt (empty strings when memory is off or empty).
+    memory_profile_block: str
+    memory_summary_block: str
     cards: list[dict]
     tool_signatures: list[str]
     loop_detected: str | None
@@ -113,7 +116,13 @@ async def call_llm_node(state: AgentState, config: RunnableConfig) -> dict:
     turn_messages = await get_turn_messages(session, conv_id, turn_id)
     current_turn = [m for m in turn_messages if m["role"] != "user"]
     user_msg = {"role": "user", "content": state["user_text"]}
-    llm_messages = build_messages(state_text, state["recent"], [user_msg] + format_for_llm(current_turn))
+    llm_messages = build_messages(
+        state_text,
+        state["recent"],
+        [user_msg] + format_for_llm(current_turn),
+        profile_block=state.get("memory_profile_block") or "",
+        summary_block=state.get("memory_summary_block") or "",
+    )
 
     try:
         llm_response = await call_llm(llm_messages, get_tool_definitions())

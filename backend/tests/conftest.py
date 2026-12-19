@@ -72,6 +72,21 @@ def no_prompt_guard(request, monkeypatch):
     monkeypatch.setattr(settings, "guardrails_enabled", False)
 
 
+@pytest.fixture(autouse=True)
+def no_memory(request, monkeypatch):
+    """Code tests never run the background memory update job (no Gemini calls).
+
+    test_memory.py turns it back on with a mocked LLM. LLM-eval tests (`-m llm_eval`)
+    turn it on themselves and use the inline `run_memory_update_now` hook — they never
+    schedule the background task.
+    """
+    if request.node.get_closest_marker("memory_enabled"):
+        return
+    if request.node.get_closest_marker("llm_eval"):
+        return  # evals manage memory themselves
+    monkeypatch.setattr(settings, "memory_enabled", False)
+
+
 @pytest.fixture(scope="session")
 def engine():
     if not settings.test_database_url:
