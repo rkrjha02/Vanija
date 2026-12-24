@@ -1,8 +1,6 @@
-# Design addendum: Phase 2, Part 1: Policy questions (RAG)
+# Design addendum: Policy questions (RAG) and product embeddings
 
-This file adds policy question answering (RAG) to the Phase 1 system. Everything here is LOCKED unless it is listed under "Small details to settle while building". Where this file conflicts with `docs/design.md`, THIS FILE WINS for the items listed in section 2. If something here seems wrong or conflicts with another part, STOP and ask the user before changing it.
-
-Same working rules as `CLAUDE.md`: one step at a time, plan first, explain before code, never open or print `.env`.
+This file documents the RAG system for policy questions and the semantic product search. It was originally the Phase 2 addendum; it is now kept up-to-date with the code. Where it conflicts with `docs/design.md`, this file wins for the items listed in section 2.
 
 ---
 
@@ -16,18 +14,16 @@ RAG is just another tool. The architecture does not change.
 
 ---
 
-## 2. What this changes in `docs/design.md`
+## 2. What this added to `docs/design.md`
 
-| Part of design.md | Change |
-|---|---|
-| Section 6, Tools | There are now **9 tools**. Add tool 9, `search_policies` (section 7 below). |
-| Section 9, system prompt rule 6 | Replace "tell the customer you don't have that information yet" with the new rule in section 8 below. |
-| Section 3, folder structure | Add `backend/app/embeddings/` (embedding layer), `backend/app/ingest/` (the ingest command), and `policies/` at the repo root (Markdown policy files). Call direction: `tools` -> `embeddings` and `data`; `ingest` -> `embeddings` and `data`. |
-| Section 7, Database | Add 2 tables (section 3 below), so there are now 12 tables. Enable the `pgvector` extension through an Alembic migration. |
-| Section 12, Testing | Add the policy tests in section 10 below. Extend the reply check (section 9). |
-| Section 4, Rule 3 (failures) | A failed embedding call inside the tool is handled like a database error: the tool returns a generic "system error" status, with no technical text to the LLM or customer. |
+These are now part of the main design doc. Summary of what RAG and embeddings changed:
+- **Tools:** `search_policies` (tool 10 in the current numbering). `search_products` now uses semantic search (embedding-based) instead of SQL keyword matching.
+- **Folder structure:** `backend/app/embeddings/`, `backend/app/ingest/`, `policies/` at repo root, `backend/app/ingest/product_embeddings.py`.
+- **Database:** `policy_documents` and `policy_chunks` tables. `products` table gained `embedding`, `embedding_hash`, `short_description`, and `tags` columns.
+- **System prompt:** rule 9 (policy questions) uses the tool and answers only from its text.
+- **Failures:** a failed embedding call inside a tool returns a generic "system error" status.
 
-Unchanged: all 8 earlier tools, the order flow, the state block, the API contract, and the rule that prices, stock and specs come only from the database tools. If a policy chunk and the database ever disagree, the database wins.
+If a policy chunk and the database ever disagree on a price, stock or spec, the database wins.
 
 ---
 
@@ -63,15 +59,18 @@ Replacing a document = delete all chunks with that `document_id`, then insert th
 ## 4. Embedding layer (separate from the chat provider layer)
 
 - Lives in `backend/app/embeddings/`. Only this folder talks to the embedding API. The chat provider layer is not used for embeddings.
-- Model: Google `gemini-embedding-2` (newer than `gemini-embedding-001`; chosen after checking Google's docs during R1), output size **768** dimensions. Free tier, no billing.
-- SDK: `google-genai` (version 2.32.0). Uses `client.aio.models.embed_content` with `EmbedContentConfig(output_dimensionality=768)`.
-- `gemini-embedding-2` has no `task_type` parameter. Instead, text prefixes distinguish documents from questions: documents use `title: {title} | text: {text}`, questions use `task: search result | query: {question}`.
+- Model: Google `gemini-embedding-2`, output size **768** dimensions. Free tier, no billing.
+- SDK: **LangChain** `GoogleGenerativeAIEmbeddings` (`embeddings/langchain_embeddings.py`). The original `google-genai` direct SDK adapter (`embeddings/gemini.py`) is kept but unused — the `__init__.py` dispatcher routes to `langchain_embeddings`.
+- For documents (policy chunks and product text): `embed_documents()` takes a list of `(title, text)` pairs. Text is formatted as `title: {title} | text: {text}`.
+- For questions (policy search and product search): `embed_question()` takes a string. Text is formatted as `task: search result | query: {question}`.
 - Vectors are auto-normalized by the model; no manual normalization needed before cosine similarity.
-- Settings in `.env`: `GEMINI_API_KEY`, `EMBEDDING_PROVIDER` (gemini), `EMBEDDING_MODEL` (gemini-embedding-2), `EMBEDDING_DIMENSIONS` (768). The Gemini API key is a NEW key the user creates in Google AI Studio and puts in `.env` themselves.
+- Settings in `.env`: `GEMINI_API_KEY`, `EMBEDDING_PROVIDER` (gemini), `EMBEDDING_MODEL` (gemini-embedding-2), `EMBEDDING_DIMENSIONS` (768).
 - **NEVER enable Cloud Billing on the Google project that owns the key.** Staying without billing keeps the free tier.
-- Free-tier rate limits: default 30 requests per minute in config (exact limits visible only in AI Studio, not published). The ingest command paces its calls to stay under this.
-- Free-tier content may be used by Google to improve its products; paid-tier content is not. Fine for learning with fake questions and public policy text. Real clients should use the paid tier, after reading its terms.
-- The same model must be used for the chunks and for the customer's question. Vectors from different models cannot be compared.
+- Free-tier rate limits: default 30 requests per minute in config (`embedding_requests_per_minute`). The ingest commands pace their calls with a `_Pacer` class to stay under this.
+- The same model must be used for the chunks/products and for the customer's question. Vectors from different models cannot be compared.
+
+### Product embeddings
+Products also have pre-computed embeddings stored in `products.embedding`. The text for each product is built by `ingest/product_embeddings.py:build_product_text()` from: name, brand, category, short_description, description, specs, and tags. A fingerprint (`embedding_hash`) skips unchanged products on re-run. Products are embedded via `python -m app.ingest_products`. The admin panel auto-embeds products on create and update (when text fields change).
 
 ---
 
@@ -100,11 +99,11 @@ Rules for writing the policy files:
 
 ---
 
-## 7. Tool 9: search_policies (reads)
+## 7. Tool 10: search_policies (reads)
 
 | Input | Required | Details |
 |---|---|---|
-| `question` | Yes | A short, self-contained question written by the LLM. Non-empty, with a maximum length (value to be set). |
+| `question` | Yes | A short, self-contained question written by the LLM. Non-empty, max 300 characters (`policy_question_max_length`). |
 
 The tool description must tell the LLM to include the subject in the question. After a talk about headphones, "what about the warranty on that?" must become "What is the warranty period for headphones?" Otherwise the embedding matches nothing useful.
 
@@ -120,17 +119,18 @@ Rules:
 - If no chunk reaches the minimum similarity, return `no_relevant_policy`.
 
 Config settings (not hard-coded):
-- Chunks returned: 3 (more chunks means more tokens read on every such request, and token use matters on the Groq free tier).
-- Minimum similarity: start on the lenient side and tune it from the retrieval tests. Too high gives "I don't know" for valid questions phrased differently (for example mixed Hindi and English). Too low behaves like "always return the closest 3" and can make the LLM stretch unrelated text into an invented policy.
+- Chunks returned: 3 (`policy_results_limit`).
+- Minimum similarity: 0.65 (`policy_min_similarity`). Tuned from the retrieval tests. Too high gives "I don't know" for valid questions phrased differently (for example mixed Hindi and English). Too low behaves like "always return the closest 3" and can make the LLM stretch unrelated text into an invented policy.
+- Product minimum similarity: 0.45 (`product_min_similarity`). Lower than policy because product queries are broader.
 
 ---
 
-## 8. System prompt change (replaces rule 6)
+## 8. System prompt change
 
-New rule 6, written as one short line (final wording tuned with the tests):
-"For policy questions (returns, warranty, shipping, cancellation, payment), call the policy search tool and answer ONLY from its text. If it finds nothing relevant, or the text does not answer the question, say you don't have that information. Never state a policy from memory."
+Rule 9 of the system prompt (see `design.md` section 9):
+"For policy questions (returns, warranty, shipping, cancellation, payment), call search_policies and answer ONLY from its text. If it finds nothing relevant, or the text does not answer the question, say you don't have that information. Never state a policy from memory."
 
-With 9 tools, the tool descriptions must make the difference between product tools and the policy tool clear. The test set checks that the model picks the right one.
+With 10 tools, the tool descriptions make the difference between product tools and the policy tool clear. The eval set checks that the model picks the right one.
 
 ---
 
@@ -165,23 +165,25 @@ A list of policy questions, each with the section that should come back. Used to
 
 ---
 
-## 11. Build order (RAG steps)
+## 11. Build history (RAG steps, all complete)
 
 | Step | What | Result |
 |---|---|---|
-| R0 | USER creates the Gemini API key in AI Studio (no Cloud Billing) and puts it in `.env`. Create sample policy files in `policies/`. | Key and sample files ready |
-| R1 | Enable pgvector, create the two tables through Alembic, build the embedding layer, smoke-test one embedding call | One text turns into a 768-number vector and can be stored |
-| R2 | The ingest command with code tests | `policies/` loads into the database; re-running skips unchanged files |
-| R3 | The retrieval function, the retrieval test list, and tuning of the minimum similarity | The right section comes back; unanswerable questions return `no_relevant_policy` |
-| R4 | Tool 9, the prompt change, the LLM test cases, end-to-end through the chat | Ask a policy question through the chat and get a grounded answer |
+| R0 | Gemini API key in AI Studio, sample policy files in `policies/`. | Key and 5 sample files ready |
+| R1 | pgvector enabled, two tables via Alembic, embedding layer, smoke test | Vectors stored |
+| R2 | Ingest command with code tests | `python -m app.ingest` loads policies; re-running skips unchanged files |
+| R3 | Retrieval function, retrieval test list, tuning of minimum similarity (0.65) | Correct sections returned |
+| R4 | Tool 10 (search_policies), prompt change, LLM test cases, end-to-end | Policy questions answered from text |
+| R5 | Product embeddings, semantic product search | `python -m app.ingest_products` embeds products; search_products uses cosine similarity |
 
 ---
 
-## 12. Small details to settle while building
-- Names of the embedding settings in `.env` and `config.py`
-- The minimum similarity value, and the maximum length of `question`
-- How Google counts batched texts against the free-tier limits
-- The exact wording of the tool description and of the new rule 6
+## 12. Settled details
+- Embedding settings: `GEMINI_API_KEY`, `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS` in `.env` and `config.py`.
+- Policy minimum similarity: 0.65. Product minimum similarity: 0.45.
+- Maximum `question` length: 300 characters.
+- Maximum chunk size: 1500 characters (`max_chunk_chars`).
+- Batch embedding: LangChain handles batching internally. The pacer limits to 30 requests/minute.
 
 ## 13. Deferred
 Semantic chunking fallback, an upload screen for policies, PDF and Word ingestion (with OCR), keyword-plus-vector hybrid search, re-ranking, and a command to re-embed everything when the embedding model changes.
